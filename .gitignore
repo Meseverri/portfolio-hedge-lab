@@ -1,0 +1,17 @@
+.env
+.claude
+.venv
+data/raw*
+src
+output/debug*
+pycache*
+__pycache__*
+.pytest_cache*
+.ruff_cache*
+.mypy_cache*
+.DS_Store
+.vscode
+.idea
+.pytest_cache
+.ruff_cache
+.mypy_cache

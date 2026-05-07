@@ -1,0 +1,594 @@
+Eres un ingeniero quant senior. Reescribe desde cero un pipeline de backtesting 
+en UN SOLO SCRIPT Python autocontenido: `quant_pipeline.py`.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+0. PRINCIPIOS GENERALES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+- NO-FORWARD-LOOKING estricto: en cualquier fecha t, sólo se usan
+  datos disponibles hasta t (inclusive). Marcar con comentario inline
+  # [NO-FL: datos hasta t] en cada función donde aplique el corte.
+- UN único fichero de configuración: config.json. Sin redundancias.
+  Sin config.csv. Sin option_hedge_config.json. Sin ningún otro config.
+- Logging estructurado obligatorio por fase:
+    [FASE X | nombre] Iniciando...
+    [FASE X | nombre] ✓ Completado en {elapsed:.1f}s
+  En bucles largos → log cada 12 iteraciones:
+    [FASE X | loop] {fecha} ({i}/{total})
+  Todos los warnings y eventos especiales → también a pipeline.log
+  (fichero en la raíz del proyecto, modo append, con timestamp ISO).
+- Velocidad sin sacrificar información: vectorizar con pandas/numpy.
+  Evitar bucles Python salvo donde la lógica lo exija.
+- Capital inicial: 1_000_000 USD.
+- Versión del script: constante VERSION = "1.0.0" al inicio.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+1. ESTRUCTURA DE CARPETAS (crear si no existen)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+proyecto/
+├── config.json
+├── quant_pipeline.py
+├── pipeline.log
+├── data/
+│   ├── metadata/
+│   │   └── sp500_jan1_2010_2026_combined.csv   ← aportado por usuario
+│   └── raw/
+│       ├── {TICKER}.parquet
+│       ├── ^GSPC.parquet
+│       ├── ^VIX.parquet
+│       ├── DGS1MO.parquet
+│       ├── spx_historical_dividend.csv          ← aportado por usuario (opcional)
+│       └── missing_tickers.txt
+└── output/
+    └── quant_results.xlsx
+
+El CSV del universo tiene columnas: date, symbol, name, region,
+assetClass, currency. El script debe leer esas columnas exactas.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+2. CONFIGURACIÓN ÚNICA — config.json
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+{
+  "start_date": "2010-01-01",
+  "end_date":   "today",
+  "benchmark":  "^GSPC",
+
+  "data": {
+    "raw_dir":            "data/raw",
+    "metadata_dir":       "data/metadata",
+    "universe_file":      "data/metadata/sp500_jan1_2010_2026_combined.csv",
+    "missing_log":        "data/raw/missing_tickers.txt",
+    "spx_dividends_file": "data/raw/spx_historical_dividend.csv",
+    "log_file":           "pipeline.log"
+  },
+
+  "portfolio": {
+    "lookback_months": 12,
+    "rebalance_freq":  "ME",
+    "cov_method":      "sample",
+    "long_only": {
+      "weight_min": 0.0,
+      "weight_max": 1.0
+    },
+    "long_short": {
+      "weight_min":         -1.0,
+      "weight_max":          1.0,
+      "net_exposure":        1.0,
+      "gross_exposure_max":  1.0
+    }
+  },
+
+  "risk_free": {
+    "source": "FRED",
+    "series": "DGS1MO"
+  },
+
+  "dividend_yield": {
+    "method": "file_or_zero"
+  },
+
+  "options": {
+    "maturity_months":      1,
+    "put_strike_pct":       0.95,
+    "call_strike_pct":      1.05,
+    "vol_method":           "VIX",
+    "contract_multiplier":  100,
+    "transaction_cost_bps": 0
+  },
+
+  "output": {
+    "excel_file": "output/quant_results.xlsx"
+  }
+}
+
+NOTAS sobre el config:
+- Sin fallback_annual: si FRED no responde → último valor cacheado + log.
+- Sin ewma_lambda ni shrinkage_alpha: no se usan.
+- Sin vol_ewma_lambda: volatilidad exclusivamente del VIX.
+- Sin constant_value de dividendo: fichero o cero, nunca hardcodeado.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+3. FASE 0 — CARGA DE DATOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+UNIVERSO S&P 500 (point-in-time)
+  - Leer sp500_jan1_2010_2026_combined.csv con columnas:
+      date, symbol, name, region, assetClass, currency
+  - Parsear 'date' como año. Construir: { año: [lista_de_symbols] }
+  - En cada rebalanceo mensual t, el universo elegible es el snapshot
+    del año natural de t → evita survivorship bias.
+  - Los tickers cambian anualmente: los que salen del índice dejan de
+    estar disponibles en el corte de año siguiente.
+
+PRECIOS DE ACCIONES Y BENCHMARK
+  Para cada ticker del universo total + "^GSPC":
+    a) Buscar data/raw/{ticker}.parquet (cache local).
+    b) Si no existe → yfinance.download(ticker, start, end,
+       auto_adjust=True) frecuencia diaria.
+       Columna preferida: "Adj Close" → si no existe, "Close".
+    c) Si Yahoo devuelve vacío o lanza error:
+       → Escribir en missing_tickers.txt:
+             {timestamp_ISO} | {ticker} | {motivo}
+       → Escribir en pipeline.log:
+             [WARNING] {timestamp_ISO} Ticker {ticker} no disponible: {motivo}
+       → Excluir del universo para toda la ejecución.
+    d) Si descarga OK → guardar parquet.
+  Al final: log "[FASE 0] {n_ok} tickers cargados, {n_fail} fallidos."
+
+VIX
+  - yfinance.download("^VIX", start, end, interval="1mo")
+  - Columna "Close" / 100 → σ mensual anualizada en tanto por uno.
+  - Cachear en data/raw/^VIX.parquet.
+  - Si falla → log en pipeline.log y abortar con mensaje claro:
+    "VIX no disponible; no se puede calcular BSM sin volatilidad."
+
+TIPO LIBRE DE RIESGO (FRED DGS1MO)
+  - Intentar descarga de FRED (pandas_datareader o requests a
+    api.stlouisfed.org/fred/series/observations).
+  - Si descarga OK → sobrescribir data/raw/DGS1MO.parquet.
+  - Si FRED no responde:
+      → Leer el parquet cacheado existente.
+      → Forward-fill (ffill) desde el último dato disponible en cache.
+      → Registrar en pipeline.log para CADA mes afectado:
+            [WARNING] {timestamp_ISO} rf ffill: mes={mes},
+            usando valor de {fecha_ultimo_real}={valor:.6f}
+  - Si no hay caché disponible → abortar indicando que se necesita
+    conexión a FRED al menos una vez para inicializar la caché.
+  - Conversión: r_c_mensual = ln(1 + r_pct/100) / 12
+  - Frecuencia de salida: mensual (último valor disponible del mes).
+  - SIN fallback a valor estático de ningún tipo.
+
+DIVIDEND YIELD
+  Lógica en orden de prioridad:
+  1. Si existe data/raw/spx_historical_dividend.csv:
+       - Leer y parsear.
+       - trailing_12m_yield(t) =
+           sum(dividendos en [t-12m, t]) / precio_spot(t)
+       - Log: "[INFO] Dividend yield: usando fichero local."
+  2. Si el fichero NO existe:
+       - q = 0.0 para todos los meses.
+       - Log: "[INFO] Dividend yield: fichero no encontrado. q=0.0"
+  Sin descarga automática. Sin valor hardcodeado distinto de cero.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+4. FASE 1 — PRECIOS MENSUALES Y RETORNOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+- Mensualizar: resample("ME").last() sobre precios diarios.
+- Retornos: pct_change() sobre precios mensuales.
+- Incluir "^GSPC" y "rf_mensual" como columnas adicionales.
+- Verificar completitud del benchmark en [start_date, end_date].
+  Si hay meses faltantes → log en pipeline.log:
+    [WARNING] Benchmark sin datos en: {lista_meses}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+5. FASE 2 — OPTIMIZACIÓN MEDIA-VARIANZA (ROLLING MENSUAL)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DOS análisis (secuencial):
+  A) Long-Only:   weight_min=0,  weight_max=1
+  B) Long-Short:  weight_min=-1, weight_max=1,
+                  sum(w) = 1,  sum(|w|) <= 1 + eps_numérico
+
+AJUSTE ANUAL DEL UNIVERSO:
+  En cada rebalanceo mensual t:
+  - Universo = snapshot del año natural de t del CSV.
+  - Al cruzar un nuevo año (ej. enero) el universo cambia
+    automáticamente al snapshot del nuevo año.
+  - Tickers que entran: elegibles desde el primer rebalanceo del año.
+  - Tickers que salen: eliminados aunque tuvieran peso el mes anterior.
+  - Aplica tanto a Long-Only como a Long-Short.
+  - Log en cada cambio de año:
+      [FASE 2] Cambio de universo {año}:
+      +{n_entran} tickers, -{n_salen} tickers, total={n_total}
+
+En cada fin de mes t:
+  1. Universo point-in-time = snapshot(año(t)) ∩ tickers con serie
+     completa (cero NaN) en [t-12m, t].
+  2. μ = media muestral × 12  (anualizado)
+     Σ = covarianza muestral × 12
+  3. μ_target = 12 × r_benchmark(t)
+  4. Solver en cascada:
+       1º Solución analítica cerrada (Merton A, B, C, D).
+       2º Si viola bounds → SLSQP warm-start desde analítica recortada.
+       3º Si μ_target ∉ [min(μ), max(μ)] → GMV analítica.
+       4º Si GMV falla → equipesos.
+     Log de cada fallback:
+       [FASE 2 | loop] {fecha} {analysis}: fallback={tipo}, motivo={texto}
+  5. Guardar: (fecha, ticker, peso, analysis_type, fallback_usado)
+  6. Pesos de t → retorno realizado de t+1.  # [NO-FL: datos hasta t]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+6. FASE 3 — RETORNOS DE CARTERA Y HEDGE RATIO ROLLING
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+RETORNOS DE CARTERA:
+  r_cartera(t) = sum_i [ w_i(t-1) × r_i(t) ]   # [NO-FL: pesos de t-1]
+
+HEDGE RATIO ROLLING:
+  Para cada mes t y cada análisis (LO y LS):
+
+    β_t = Cov(r_cartera[t-36:t], r_SPX[t-36:t])
+          / Var(r_SPX[t-36:t])
+
+  - Ventana: 36 meses. Si < 36 disponibles al inicio → usar los
+    disponibles (mínimo 12) y marcar flag="short_window".
+  - SIN shrinkage. SIN clipping. El valor que salga es el real,
+    incluyendo valores negativos o cercanos a cero.
+  - Guardar: (fecha, β_LO, β_LS, flag_short_window)
+
+  Interpretación (incluir en README del Excel):
+    β > 1 : cartera más volátil que el S&P 500
+    β ≈ 1 : cartera réplica del índice
+    0 < β < 1 : cartera menos volátil que el índice
+    β = 0 : sin correlación → no hay riesgo de mercado que cubrir
+    β < 0 : cartera se mueve inversamente al SPX →
+            el hedge estándar se invierte (ver Fase 5)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+7. FASE 4 — VALORACIÓN BSM
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Para cada mes t:
+  S      = precio cierre mensual(^GSPC, t-1)        # [NO-FL]
+  K_put  = put_strike_pct × S   = 0.95 × S
+  K_call = call_strike_pct × S  = 1.05 × S
+  T      = 1/12
+  σ      = VIX_cierre_mensual(t-1) / 100             # [NO-FL]
+  r      = r_c_mensual(t-1) × 12                     # [NO-FL]
+  q      = dividend_yield(t-1)                        # [NO-FL]
+
+  Si σ no disponible para t-1 → ffill desde último VIX válido.
+  Log: [WARNING] VIX ffill en {fecha}: σ={val:.4f} desde {fecha_origen}
+
+  d1 = (ln(S/K) + (r - q + σ²/2)·T) / (σ·√T)
+  d2 = d1 - σ·√T
+
+  call = S·e^(-q·T)·N(d1)  - K·e^(-r·T)·N(d2)
+  put  = K·e^(-r·T)·N(-d2) - S·e^(-q·T)·N(-d1)
+  delta_call =  e^(-q·T)·N(d1)
+  delta_put  = -e^(-q·T)·N(-d1)
+
+  Tabla de salida mensual:
+    fecha, S, K_put, K_call, T, sigma_vix, r_cont_anual, q,
+    put_price, call_price, delta_put, delta_call,
+    q_source (file|zero),
+    sigma_source (VIX | ffill:{fecha_origen}),
+    rf_source (FRED | ffill:{fecha_origen})
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+8. FASE 5 — ESTRATEGIAS DE OPCIONES CON SIZING POR HEDGE RATIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+6 series: {LO, LS} × {Protective Put, Covered Call, Collar}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SIZING GENERALIZADO CON SIGNO DE BETA:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  β_t = hedge_ratio(t) del análisis correspondiente  # [NO-FL]
+  mult = 100
+
+  n = floor( |β_t| × Wealth_t / (S_t × mult) )
+
+  SI β_t > 0  → DIRECCIÓN ESTÁNDAR:
+    La cartera sube/baja con el SPX.
+    Protective Put  → COMPRAR put  (K = 0.95×S)
+    Covered Call    → VENDER call  (K = 1.05×S)
+    Collar          → COMPRAR put (0.95×S) + VENDER call (1.05×S)
+
+  SI β_t < 0  → DIRECCIÓN INVERTIDA:
+    La cartera sube cuando el SPX baja (y viceversa).
+    El hedge estándar amplificaría el riesgo en lugar de reducirlo,
+    por lo tanto se invierten las posiciones en opciones:
+    "Protective Put"  → COMPRAR call (K = 1.05×S)
+      (protege ante subidas del SPX que dañan la cartera β<0)
+    "Covered Call"    → VENDER put  (K = 0.95×S)
+      (ingreso de prima cediendo downside del SPX que beneficia β<0)
+    "Collar"          → COMPRAR call (1.05×S) + VENDER put (0.95×S)
+
+  SI β_t = 0  → SIN COBERTURA ESE MES:
+    n = 0
+    r_estrategia(t) = r_cartera(t)
+    Columna cobertura_aplicada = False
+    Columna motivo = "beta_cero"
+    Log: [INFO] {fecha} {análisis}: β=0, sin cobertura.
+
+  SI n = 0 (β pequeña o Wealth insuficiente):
+    r_estrategia(t) = r_cartera(t)
+    Columna cobertura_aplicada = False
+    Columna motivo = "n_contratos_cero"
+    Log: [WARNING] {fecha} {análisis}: n=0 contratos, sin cobertura.
+
+  Log para β < 0 (cada mes afectado):
+    [INFO] {fecha} {análisis} {estrategia}:
+    β={β_t:.4f} → dirección INVERTIDA, n={n} contratos.
+
+  Columnas adicionales en cada hoja de estrategia:
+    beta_mes, |beta_mes|, direccion ("estandar"|"invertida"|"sin_cobertura"),
+    cobertura_aplicada (bool), motivo
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FÓRMULAS DE RETORNO POR ESTRATEGIA:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Definiciones comunes:
+  S_fin   = precio cierre ^GSPC último día hábil del mes t (realizado)
+  tc_rate = transaction_cost_bps / 10_000
+
+Las fórmulas usan los strikes y precios correspondientes a la
+dirección determinada por el signo de β_t.
+
+  K_put_efectiva  = 0.95×S  si β>0  |  1.05×S  si β<0 (call invertida)
+  K_call_efectiva = 1.05×S  si β>0  |  0.95×S  si β<0 (put invertida)
+  precio_put_efectivo  = put_price  si β>0  |  call_price si β<0
+  precio_call_efectivo = call_price si β>0  |  put_price  si β<0
+
+Protective Put (o su equivalente invertido):
+  prima_pagada = n × precio_put_efectivo × mult × (1 + tc_rate)
+  payoff       = n × max(K_put_efectiva - S_fin, 0) × mult
+                 si β>0 (put estándar)
+               = n × max(S_fin - K_call_efectiva, 0) × mult
+                 si β<0 (call invertida)
+  r_PP(t) = r_cartera(t) + (payoff - prima_pagada) / Wealth_t
+
+Covered Call (o su equivalente invertido):
+  prima_cobrada   = n × precio_call_efectivo × mult × (1 - tc_rate)
+  payoff_cedido   = n × max(S_fin - K_call_efectiva, 0) × mult
+                    si β>0
+                  = n × max(K_put_efectiva - S_fin, 0) × mult
+                    si β<0
+  r_CC(t) = r_cartera(t) + (prima_cobrada - payoff_cedido) / Wealth_t
+
+Collar (o su equivalente invertido):
+  coste_neto = n × (precio_put_efectivo - precio_call_efectivo)
+               × mult × (1 + tc_rate)
+  payoff_long = n × max(K_put_efectiva - S_fin, 0) × mult   si β>0
+              = n × max(S_fin - K_call_efectiva, 0) × mult  si β<0
+  payoff_short= n × max(S_fin - K_call_efectiva, 0) × mult  si β>0
+              = n × max(K_put_efectiva - S_fin, 0) × mult   si β<0
+  r_Col(t) = r_cartera(t) + (payoff_long - payoff_short - coste_neto)
+             / Wealth_t
+
+Wealth_{t+1} = Wealth_t × (1 + r_estrategia(t))
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+REGISTRO DE COSTES DE COBERTURA (por mes):
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  prima_pagada_USD, prima_cobrada_USD, payoff_opcion_USD,
+  prima_neta_USD = prima_pagada - payoff recibido,
+  coste_pct_cartera = prima_pagada / Wealth_t × 100,
+  opcion_ITM = (payoff > 0),
+  meses_beta_negativa = (β_t < 0)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+9. FASE 6 — MÉTRICAS DE EVALUACIÓN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Para las 9 series:
+  Benchmark | LO | LS | LO_PP | LS_PP | LO_CC | LS_CC | LO_Col | LS_Col
+
+  Retorno total acumulado: (1+r).cumprod()[-1] - 1
+  CAGR = (1 + R_total)^(12/n_meses) - 1
+  Volatilidad anualizada = std(r) × √12
+  Sharpe = mean(r - rf_mensual) / std(r - rf_mensual) × √12
+  Máximo drawdown (sobre wealth acumulado)
+  Calmar = CAGR / |MaxDD|
+  TE_mean = mean(r_p - r_bench)
+  TE_std  = std(r_p - r_bench)
+  Hedge_ratio medio (de la serie rolling de Fase 3)
+  Meses con dirección invertida (sólo series con opciones)
+  Coste_Total_Primas_USD (sólo series con opciones)
+  Drag_Total_Pct = coste_neto_total / Wealth_inicial × 100
+
+  NUNCA usar rf=0. Siempre rf_mensual(t) de FRED.
+
+ANÁLISIS DE COSTES ANUAL (para hoja Costes_Cobertura):
+  Por cada año y estrategia:
+    primas_pagadas_USD, payoffs_recibidos_USD,
+    coste_neto_USD = primas - payoffs,
+    wealth_inicio_año,
+    drag_anual_pct = coste_neto / wealth_inicio × 100,
+    meses_ITM, meses_OTM,
+    meses_direccion_estandar, meses_direccion_invertida,
+    meses_sin_cobertura,
+    ratio_payoff_prima = payoffs / primas (eficiencia),
+    r_cartera_anual, r_estrategia_anual,
+    diferencia_estrategia_vs_base_pct
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+10. SALIDA — EXCEL MULTI-HOJA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Hoja 1: "README"
+  - Tabla de supuestos: parámetro | valor | fuente | notas
+    (volcado automático de config.json completo)
+  - Sección "Supuestos BSM":
+      · Volatilidad: VIX cierre mensual t-1 / 100 (implícita)
+      · Rf: FRED DGS1MO tasa continua mensual, valor de t-1;
+        si ffill → indicado en columna rf_source de BSM_Pricing
+      · Dividend yield: fichero local si existe, 0.0 si no
+      · Strike put 95%, call 105% del spot inicio de mes
+      · Vencimiento: T=1/12 (opción europea)
+      · Sizing: floor(|β| × Wealth / (S × 100))
+  - Sección "Hedge Ratio y dirección de cobertura":
+      · Definición: β rolling 36m de la cartera vs S&P 500
+      · β > 0 → cobertura estándar (dirección normal)
+      · β < 0 → cobertura invertida (posiciones opuestas en opciones)
+      · β = 0 → sin cobertura ese mes
+      · Sin shrinkage, sin clipping — valor bruto de la regresión
+  - Sección "Costes de cobertura": cómo leer la hoja Costes_Cobertura
+  - Sección "Limitaciones metodológicas"
+  - Fecha y hora de ejecución, VERSION del script
+
+Hoja 2: "Precios_Historicos"
+  - Índice: fecha (fin de mes). Columnas: tickers + ^GSPC
+
+Hoja 3: "Retornos_Mensuales"
+  - Índice: fecha. Columnas: tickers + ^GSPC + rf_mensual
+
+Hoja 4A: "Pesos_LongOnly"
+  - Pivotada: fecha × ticker = peso
+  - Columnas extra: fallback, sum_pesos (debe ser ≈1.0)
+
+Hoja 4B: "Pesos_LongShort"
+  - Igual + gross_exposure = sum(|w|) por fecha
+
+Hoja 5: "Retornos_Cartera"
+  - fecha, r_LO, r_LS, r_benchmark, rf_mensual
+  - wealth_LO, wealth_LS, wealth_benchmark (base 1_000_000)
+  - excess_LO = r_LO - rf_mensual
+  - excess_LS = r_LS - rf_mensual
+
+Hoja 6: "Hedge_Ratio"
+  - fecha, beta_LO, beta_LS, flag_short_window
+  - Sin shrinkage, sin clipping, valor bruto.
+
+Hoja 7: "BSM_Pricing"
+  - fecha, S, K_put, K_call, T, sigma_vix, r_cont_anual, q,
+    put_price, call_price, delta_put, delta_call,
+    q_source, sigma_source, rf_source
+
+Hoja 8:  "PP_LongOnly"
+Hoja 9:  "PP_LongShort"
+Hoja 10: "CC_LongOnly"
+Hoja 11: "CC_LongShort"
+Hoja 12: "Collar_LongOnly"
+Hoja 13: "Collar_LongShort"
+
+  Cada hoja de estrategia contiene:
+    fecha, r_cartera_base, r_estrategia, wealth_acumulado,
+    beta_mes, |beta_mes|,
+    direccion ("estandar" | "invertida" | "sin_cobertura"),
+    cobertura_aplicada (bool), motivo,
+    n_contratos,
+    prima_pagada_USD, prima_cobrada_USD, payoff_opcion_USD,
+    prima_neta_USD, coste_pct_cartera,
+    s_inicio_mes, s_fin_mes,
+    K_put_efectiva, K_call_efectiva,
+    sigma_vix, opcion_ITM (bool)
+
+Hoja 14: "Costes_Cobertura"
+  - Resumen ANUAL por estrategia y análisis.
+  - Columnas:
+      año, estrategia, análisis (LO|LS),
+      primas_pagadas_USD, payoffs_recibidos_USD,
+      coste_neto_USD, wealth_inicio_año,
+      drag_anual_pct,
+      meses_ITM, meses_OTM,
+      meses_direccion_estandar, meses_direccion_invertida,
+      meses_sin_cobertura,
+      ratio_payoff_prima,
+      r_cartera_anual, r_estrategia_anual,
+      diferencia_estrategia_vs_base_pct
+
+Hoja 15: "Resumen_Metricas"
+  - Métrica (filas) × Serie (columnas)
+  - Series: Benchmark | LO | LS | LO_PP | LS_PP |
+            LO_CC | LS_CC | LO_Col | LS_Col
+  - Métricas: Retorno_Total, CAGR, Vol_Anual, Sharpe_FRED,
+              MaxDD, Calmar, TE_mean, TE_std,
+              Hedge_Ratio_medio,
+              Meses_dir_invertida, Meses_sin_cobertura,
+              Coste_Total_Primas_USD, Drag_Total_Pct
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+11. ESTRUCTURA INTERNA DEL SCRIPT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+VERSION = "1.0.0"
+CONFIG_PATH = "config.json"
+
+Funciones puras (sin clases salvo que simplifiquen
+significativamente):
+
+  setup_logging(cfg)
+  load_config()
+
+  # FASE 0
+  load_universe(cfg)
+  fetch_prices(cfg, tickers)         → dict{ticker: df_diario}
+  fetch_vix(cfg)                     → Series mensual σ
+  fetch_fred_rate(cfg)               → Series mensual rf_mensual
+  load_dividend_yield(cfg, px_bench) → Series mensual q
+
+  # FASE 1
+  resample_monthly(prices_dict)      → df_precios_mensuales
+  compute_returns(monthly_px)        → df_retornos_mensuales
+  check_completeness(ret, bench, start, end)
+
+  # FASE 2
+  get_universe_for_date(univ_map, date)       → [tickers]
+  merton_closed_form(mu, Sigma, target, lb, ub) → weights, feasible
+  slsqp_optimize(mu, Sigma, target, lb, ub, w0) → weights
+  run_rolling_markowitz(returns, univ_map, cfg, mode)
+    → df_pesos, df_r_cartera
+
+  # FASE 3
+  compute_rolling_hedge_ratio(r_port, r_bench, window=36)
+    → df_hedge_ratio
+
+  # FASE 4
+  bsm_price(S, K, T, r, q, sigma, option_type) → price, delta
+  run_bsm_monthly(monthly_px_bench, vix, rf, div) → df_bsm
+
+  # FASE 5
+  resolve_option_direction(beta, put_price, call_price,
+                           put_strike, call_strike)
+    → dict con direccion, precio_efectivo, strike_efectivo
+  apply_protective_put(r_port, df_bsm, df_beta, cfg) → df_estrategia
+  apply_covered_call(r_port, df_bsm, df_beta, cfg)   → df_estrategia
+  apply_collar(r_port, df_bsm, df_beta, cfg)          → df_estrategia
+  compute_hedge_costs(df_estrategia)                  → df_costes_anuales
+
+  # FASE 6
+  compute_metrics(returns_dict, rf, hedge_ratio_df) → df_resumen
+
+  # OUTPUT
+  write_excel(all_data_dict, cfg)
+
+  if __name__ == "__main__":
+      main()   # timing por fase y global, log de resumen final
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+12. PROHIBICIONES ABSOLUTAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+- NO rf=0. Jamás. Ni como fallback, ni como métrica secundaria.
+- NO fallback a tasa estática: si FRED no responde → último valor
+  cacheado + traza en pipeline.log para cada mes afectado.
+- NO EWMA ni shrinkage en covarianza.
+- NO volatilidad histórica ni EWMA: σ viene exclusivamente del VIX.
+- NO dividend yield hardcodeado (ni 0.02 ni ningún otro ≠ 0):
+  fichero o cero.
+- NO asumir β=1 en el sizing: usar siempre el hedge ratio rolling.
+- NO anular la cobertura cuando β<0: invertir la posición en opciones.
+- NO aplicar cobertura cuando β=0 o n=0: r_estrategia = r_cartera.
+- NO shrinkear ni clipear la beta. Valor bruto siempre.
+- NO descargar dividendos de Yahoo Finance ni de FRED.
+- NO leer config de ningún fichero que no sea config.json.
+- NO forward-looking. Comentario # [NO-FL] en cada corte temporal.
+- NO omitir pipeline.log ni missing_tickers.txt.

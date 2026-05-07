@@ -1,0 +1,17 @@
+# Dependencias de quant_pipeline.py (imports estándar + paquetes externos)
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.10.0
+
+# Datos de mercado: precios diarios de acciones, ^GSPC y ^VIX
+yfinance>=0.2.40
+
+# Cliente HTTP para la API de FRED (tasa libre de riesgo DGS1MO)
+requests>=2.31.0
+
+# Backend de parquet usado por pd.read_parquet / pd.to_parquet
+# (caché local de tickers, ^VIX y DGS1MO en data/raw/*.parquet)
+pyarrow>=14.0.0
+
+# Motor de escritura del Excel multi-hoja en output/quant_results.xlsx
+openpyxl>=3.1.0

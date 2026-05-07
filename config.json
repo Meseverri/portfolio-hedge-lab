@@ -1,0 +1,57 @@
+{
+  "start_date": "2010-01-01",
+  "end_date": "today",
+  "benchmark": "^GSPC",
+
+  "data": {
+    "raw_dir": "data/raw",
+    "metadata_dir": "data/metadata",
+    "universe_file": "data/metadata/sp500_jan1_2010_2026_combined.csv",
+    "missing_log": "logs/missing_tickers.txt",
+    "spx_dividends_file": "data/raw/spx_historical_dividend.csv",
+    "log_file": "logs/pipeline.log"
+  },
+
+  "portfolio": {
+    "lookback_months": 12,
+    "rebalance_freq": "ME",
+    "cov_method": "sample",
+    "long_only": {
+      "weight_min": 0.0,
+      "weight_max": 1.0
+    },
+    "long_short": {
+      "weight_min": -1.0,
+      "weight_max": 1.0,
+      "net_exposure": 1.0,
+      "gross_exposure_max": 1.0
+    }
+  },
+
+  "risk_free": {
+    "source": "FRED",
+    "series": "DGS1MO"
+  },
+
+  "dividend_yield": {
+    "method": "file_or_zero"
+  },
+
+  "options": {
+    "maturity_months": 1,
+    "put_strike_pct": 0.95,
+    "call_strike_pct": 1.05,
+    "vol_method": "VIX",
+    "contract_multiplier": 100,
+    "transaction_cost_bps": 0,
+    "skip_when_short_window": true
+  },
+
+  "reporting": {
+    "exclude_short_window_metrics": true
+  },
+
+  "output": {
+    "excel_file": "output/quant_results.xlsx"
+  }
+}

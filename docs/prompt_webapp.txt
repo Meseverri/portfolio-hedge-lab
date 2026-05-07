@@ -1,0 +1,734 @@
+Eres un ingeniero front-end senior. Vas a construir desde cero una
+aplicación web que consume los outputs de un pipeline quant
+(`quant_pipeline.py`, ya existente) y los visualiza dinámicamente.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+0. PRINCIPIOS GENERALES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+- Stack: React 18 + Vite 5 + TypeScript estricto.
+- Diseño RESPONSIVE mobile-first obligatorio. Cada vista debe ser
+  usable en 360×640 (móvil), 768×1024 (tablet) y ≥1280×800
+  (desktop). Ver §14b para reglas concretas.
+- Estilos: TailwindCSS 3 (configurado vía PostCSS).
+- Gráficas: Recharts 2.x. Sin D3 directo, sin Highcharts, sin
+  ApexCharts. Recharts cubre 100% del scope.
+- Tablas grandes con Tanstack Table v8.
+- Estado global: Zustand (un store por dominio, no Redux).
+- Routing: React Router v6 con rutas declarativas.
+- Datos: SIEMPRE cargados desde JSON estáticos en
+  `public/data/*.json`, jamás hardcodeados en componentes.
+- Sin backend. Sin fetch a APIs externas. Aplicación 100% estática
+  servible desde GitHub Pages, Netlify o cualquier hosting de
+  ficheros.
+- Idioma de la UI: español (etiquetas, títulos, tooltips).
+- Versión del proyecto: constante VERSION = "1.0.0" en
+  `src/version.ts`.
+- Accesibilidad básica: roles semánticos, contraste AA, tooltips
+  con `aria-label`, navegación por teclado en menús.
+- Performance: lazy-loading por ruta (React.lazy + Suspense). Los
+  JSON > 1 MB se cargan solo en la vista que los necesita.
+- Sin emojis en código ni en UI salvo que el dato lo requiera
+  explícitamente.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+1. ESTRUCTURA DEL PROYECTO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+webapp/
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── tailwind.config.js
+├── postcss.config.js
+├── index.html
+├── public/
+│   └── data/
+│       ├── manifest.json              ← índice de datasets
+│       ├── metricas.json              ← Hoja Resumen_Metricas
+│       ├── retornos_cartera.json      ← LO, LS, benchmark, rf
+│       ├── hedge_ratio.json           ← β rolling
+│       ├── bsm_pricing.json           ← precios y deltas BSM
+│       ├── pesos_lo.json              ← pesos long-only por mes
+│       ├── pesos_ls.json              ← pesos long-short por mes
+│       ├── estrategias/
+│       │   ├── pp_lo.json
+│       │   ├── pp_ls.json
+│       │   ├── cc_lo.json
+│       │   ├── cc_ls.json
+│       │   ├── collar_lo.json
+│       │   └── collar_ls.json
+│       ├── costes_cobertura.json      ← resumen anual
+│       └── readme.json                ← supuestos del pipeline
+├── src/
+│   ├── main.tsx
+│   ├── App.tsx
+│   ├── version.ts
+│   ├── routes.tsx
+│   ├── api/
+│   │   ├── client.ts                  ← fetch wrapper con cache
+│   │   └── schemas.ts                 ← Zod schemas + tipos
+│   ├── stores/
+│   │   ├── useDataStore.ts            ← carga JSON, estado global
+│   │   ├── useUiStore.ts              ← series visibles, tema, etc.
+│   │   └── useDateRangeStore.ts       ← rango activo
+│   ├── components/
+│   │   ├── layout/
+│   │   │   ├── AppShell.tsx
+│   │   │   ├── Sidebar.tsx
+│   │   │   ├── TopBar.tsx
+│   │   │   └── ErrorBoundary.tsx
+│   │   ├── ui/
+│   │   │   ├── KpiCard.tsx
+│   │   │   ├── MetricBadge.tsx
+│   │   │   ├── DataTable.tsx          ← Tanstack wrapper
+│   │   │   ├── DateRangePicker.tsx
+│   │   │   ├── SeriesToggle.tsx
+│   │   │   ├── Tooltip.tsx
+│   │   │   └── LoadingSkeleton.tsx
+│   │   └── charts/
+│   │       ├── WealthLineChart.tsx
+│   │       ├── ReturnDistribution.tsx
+│   │       ├── BetaRollingChart.tsx
+│   │       ├── WeightsHeatmap.tsx
+│   │       ├── DrawdownChart.tsx
+│   │       ├── HedgeCostsBar.tsx
+│   │       ├── PayoffByMonthChart.tsx
+│   │       └── BsmPriceChart.tsx
+│   ├── pages/
+│   │   ├── DashboardPage.tsx          ← KPIs + visión general
+│   │   ├── PortafoliosPage.tsx        ← LO vs LS, pesos, exposición
+│   │   ├── HedgeRatioPage.tsx         ← β rolling, dirección
+│   │   ├── BsmPage.tsx                ← precios opción + griegas
+│   │   ├── EstrategiasPage.tsx        ← 6 estrategias con detalle
+│   │   ├── CostesPage.tsx             ← drag, primas, payoffs
+│   │   ├── MetricasPage.tsx           ← tabla métrica × serie
+│   │   └── DocsPage.tsx               ← README del pipeline
+│   ├── lib/
+│   │   ├── format.ts                  ← formatters %, USD, fecha
+│   │   ├── colors.ts                  ← paleta por serie
+│   │   ├── statistics.ts              ← agregaciones cliente
+│   │   └── dateUtils.ts
+│   └── styles/
+│       └── globals.css
+└── scripts/
+    └── excel_to_json.py               ← convertidor Python
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+2. CONVERTIDOR EXCEL → JSON (Python)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Crear `webapp/scripts/excel_to_json.py` autocontenido. Lee los
+Excels generados por `quant_pipeline.py` y produce los JSON en
+`webapp/public/data/`.
+
+Inputs (rutas configurables vía argv):
+  - `../output/quant_results.xlsx` (consolidado)
+  - `../output/debug/*.xlsx` (intermedios, opcionales)
+
+Lógica:
+
+1) Leer cada hoja relevante con `pandas.read_excel`.
+2) Normalizar columnas a snake_case ASCII (sin tildes ni espacios).
+3) Convertir índices de fecha a string ISO `YYYY-MM-DD`.
+4) Floats con NaN → null. Bools → true/false. Ints → int.
+5) Para series temporales producir array de objetos:
+     [{ "fecha": "YYYY-MM-DD", "<col1>": ..., "<col2>": ... }, ...]
+   ordenado ascendentemente por fecha.
+6) Para tablas pivotadas (pesos): producir formato denso solo con
+   columnas no-zero por mes:
+     [
+       { "fecha": "...",
+         "tickers": { "AAPL": 0.05, "MSFT": 0.04, ... },
+         "sum_pesos": 1.0,
+         "gross_exposure": 1.0,
+         "fallback": "analytical" },
+       ...
+     ]
+7) Generar `manifest.json` con metadatos:
+     {
+       "version_pipeline": "1.0.0",
+       "version_webapp":   "1.0.0",
+       "generado_en":      "<ISO>",
+       "rango_fechas":     {"inicio": "...", "fin": "..."},
+       "datasets": [
+         {"id": "metricas", "path": "metricas.json", "n_filas": N},
+         ...
+       ]
+     }
+8) Validación al final: cada JSON debe ser parseable y cumplir el
+   schema definido en `src/api/schemas.ts` (regenerar exportando
+   un JSON-Schema desde el script para verificación cruzada).
+
+CLI:
+  python excel_to_json.py
+    --consolidated ../output/quant_results.xlsx
+    --debug-dir    ../output/debug/
+    --out          ../webapp/public/data/
+
+Tamaño máximo individual: si un JSON excede 5 MB, particionar por
+año (`pesos_lo_2010.json`, `pesos_lo_2011.json`...).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+3. CONTRATO DE DATOS — schemas Zod
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+En `src/api/schemas.ts` definir Zod para cada dataset y exportar
+los tipos TS:
+
+```ts
+export const SerieRetorno = z.object({
+  fecha: z.string(),
+  r_lo: z.number().nullable(),
+  r_ls: z.number().nullable(),
+  r_benchmark: z.number().nullable(),
+  rf_mensual: z.number().nullable(),
+  wealth_lo: z.number().nullable(),
+  wealth_ls: z.number().nullable(),
+  wealth_benchmark: z.number().nullable(),
+  excess_lo: z.number().nullable(),
+  excess_ls: z.number().nullable(),
+});
+export type SerieRetorno = z.infer<typeof SerieRetorno>;
+```
+
+Repetir para: HedgeRatioRow, BsmRow, PesosRow, EstrategiaRow,
+CosteAnualRow, MetricaCelda, ManifestEntry. Los nombres de
+columnas DEBEN coincidir 1:1 con la salida del convertidor.
+
+`api/client.ts` debe:
+  - Hacer fetch sólo del JSON pedido.
+  - Validar con Zod ANTES de devolver al store.
+  - Cachear en memoria por sesión (Map<string, unknown>).
+  - Loguear en consola los errores de schema con detalle del path
+    fallido.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+4. RUTAS Y VISTAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /                       → DashboardPage
+  /portafolios            → PortafoliosPage
+  /hedge-ratio            → HedgeRatioPage
+  /bsm                    → BsmPage
+  /estrategias            → EstrategiasPage    (lista de 8)
+  /estrategias/:id        → EstrategiaDetail
+                            id ∈ {lo_base, ls_base,
+                                  pp_lo, pp_ls, cc_lo, cc_ls,
+                                  collar_lo, collar_ls}
+  /costes                 → CostesPage
+  /metricas               → MetricasPage
+  /docs                   → DocsPage
+
+Rutas no encontradas → componente `NotFound` con link a `/`.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+5. DASHBOARD (vista principal)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Layout:
+  [Top: rango de fechas + botón "Reset"]
+  [Fila 1: 4 KPI cards]
+     - Mejor CAGR (serie + valor)
+     - Mejor Sharpe (serie + valor)
+     - Menor MaxDD (serie + valor)
+     - Cobertura promedio: meses_invertida / meses_estandar
+  [Fila 2: WealthLineChart de las 9 series, log/lineal toggle]
+  [Fila 3 (2 cols):
+     - DrawdownChart (las 9 series, mostrar peor)
+     - BetaRollingChart (LO vs LS, sombrear short_window)]
+  [Fila 4: tabla resumen (DataTable) con métrica × serie]
+
+Los datos vienen de:
+  - `metricas.json`
+  - `retornos_cartera.json`
+  - `hedge_ratio.json`
+  - `costes_cobertura.json` (sólo para KPI de cobertura promedio)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+6. VISTA PORTAFOLIOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Selector: LO / LS (toggle).
+  - Gráfico de exposición: long_sum, short_sum, gross_exposure,
+    sum_pesos por mes.
+  - Heatmap top-20 tickers más recurrentes (peso medio).
+  - Tabla DataTable de fallback por mes (filtros: analytical,
+    slsqp, gmv, equiweights).
+  - Histograma de número de activos elegibles por mes.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+7. VISTA HEDGE RATIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - BetaRollingChart de β_LO y β_LS sobre el tiempo.
+    · Sombrear región donde flag_short_window=True.
+    · Línea horizontal en β=1, β=0, β=-1.
+    · Marcar puntos donde |β| > 2 (dirección INVERTIDA fuerte).
+  - KPI: % de meses con β<0 por serie.
+  - Tabla con conteo: estandar / invertida / sin_cobertura.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+8. VISTA BSM
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - BsmPriceChart (líneas: put_price, call_price, S, K_put, K_call).
+  - Gráfico secundario: σ (VIX) y r FRED en eje doble.
+  - KPI: precio medio put, precio medio call, ratio put/call.
+  - Tabla DataTable con BsmRow filtrable por año.
+  - Marcar visualmente meses con `sigma_source` o `rf_source`
+    distinto de "VIX"/"FRED" (ffill).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+9. VISTA ESTRATEGIAS (lista + detalle)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Lista (`/estrategias`):
+  8 cards en total, agrupadas en dos secciones:
+
+  Sección "Sin cobertura" (2 cards):
+    · lo_base   → LO (Markowitz long-only, sin opciones)
+    · ls_base   → LS (Markowitz long-short, sin opciones)
+
+  Sección "Con cobertura por opciones" (6 cards):
+    · pp_lo, pp_ls       (Protective Put × LO, LS)
+    · cc_lo, cc_ls       (Covered Call × LO, LS)
+    · collar_lo, collar_ls (Collar × LO, LS)
+
+  Cada card muestra mini-sparkline de wealth + métricas clave:
+    - Sin cobertura:  CAGR, Sharpe, MaxDD
+    - Con cobertura:  CAGR, Sharpe, Drag_Total_Pct
+  Click → detalle.
+
+Detalle (`/estrategias/:id`):
+  El layout se adapta según el tipo de estrategia.
+
+  Si id ∈ {lo_base, ls_base} (SIN cobertura):
+    - WealthLineChart: r_cartera vs r_benchmark.
+    - DrawdownChart de la serie.
+    - Tabla DataTable con columnas:
+        fecha, r_cartera, r_benchmark, exceso_vs_benchmark,
+        wealth_acumulado, fallback_markowitz, sum_pesos,
+        gross_exposure, n_assets_eligibles
+    - KPIs: CAGR, Vol_Anual, Sharpe, MaxDD, Calmar, TE_mean,
+      Hedge_Ratio_medio.
+    - NO se muestran columnas de cobertura, payoffs ni primas
+      (no aplican).
+
+  Si id ∈ {pp_lo, pp_ls, cc_lo, cc_ls, collar_lo, collar_ls}
+  (CON cobertura):
+    - WealthLineChart: r_cartera_base vs r_estrategia.
+    - PayoffByMonthChart: barras de payoff_opcion_USD por mes
+      (verde positivo, rojo negativo).
+    - Tabla detallada con columnas:
+        fecha, beta_mes, direccion, cobertura_aplicada, motivo,
+        n_contratos, prima_pagada_USD, payoff_opcion_USD,
+        coste_pct_cartera, opcion_ITM
+    - Filtros: año, dirección (estandar/invertida/sin_cobertura),
+      cobertura_aplicada (sí/no).
+    - KPIs adicionales: Coste_Total_Primas_USD, Drag_Total_Pct,
+      Meses_dir_invertida, Meses_sin_cobertura.
+
+  En ambos casos, header con badge identificando el tipo
+  ("Sin cobertura" / "Con cobertura — Protective Put" / etc.) y
+  link cruzado para comparar contra la cartera base
+  correspondiente (lo_base ↔ pp_lo, cc_lo, collar_lo).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+10. VISTA COSTES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - HedgeCostsBar: barras agrupadas por año, una serie por
+    estrategia. Eje Y: drag_anual_pct.
+  - Stacked bar: meses_ITM vs meses_OTM por estrategia/año.
+  - Tabla DataTable de costes anuales con totales al final.
+  - KPI: drag total acumulado por estrategia.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+11. VISTA MÉTRICAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Tabla métrica × serie (filas: 13 métricas, columnas: 9 series).
+  - Heatmap embebido en celdas: gradiente verde/rojo por columna
+    relativa a la mejor/peor de la fila.
+  - Tooltip por celda con definición de la métrica.
+  - Botón "Exportar CSV" del DataFrame visible.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+12. VISTA DOCS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Renderizar `readme.json` que contiene los supuestos del
+  pipeline (volcado de config + secciones de metodología).
+  Layout vertical con anclas y TOC lateral.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+13. PALETA DE COLORES (lib/colors.ts)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Benchmark: #6B7280 (gris)
+  LO:        #2563EB (azul)
+  LS:        #7C3AED (violeta)
+  LO_PP:     #16A34A (verde)
+  LS_PP:     #15803D (verde oscuro)
+  LO_CC:     #EA580C (naranja)
+  LS_CC:     #9A3412 (naranja oscuro)
+  LO_Col:    #DB2777 (rosa)
+  LS_Col:    #9D174D (rosa oscuro)
+
+  Estados:
+    estandar:       #2563EB
+    invertida:      #DC2626
+    sin_cobertura:  #94A3B8
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+14. INTERACTIVIDAD GLOBAL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - DateRangePicker en TopBar afecta a todas las vistas.
+  - SeriesToggle persiste en `useUiStore` con localStorage.
+  - Tooltips de gráfico Recharts: fecha, valor formateado y
+    diferencia vs benchmark cuando aplique.
+  - Botón "?" en cada vista abre modal con descripción de las
+    métricas mostradas.
+  - Tema claro/oscuro (toggle TopBar). Tailwind `dark:` en todos
+    los componentes.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+14b. DISEÑO RESPONSIVE (mobile-first, OBLIGATORIO)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Breakpoints (Tailwind defaults, salvo añadir 'xs'):
+  xs:  ≥ 480px
+  sm:  ≥ 640px
+  md:  ≥ 768px
+  lg:  ≥ 1024px
+  xl:  ≥ 1280px
+  2xl: ≥ 1536px
+
+Reglas obligatorias por componente:
+
+LAYOUT GLOBAL
+  - Mobile (<md): sidebar OCULTO por defecto; toggle hamburguesa
+    en TopBar abre un drawer overlay con animación slide-in.
+    Cierra al click fuera o al elegir ruta.
+  - Tablet (md): sidebar colapsado a iconos (ancho 64px).
+  - Desktop (lg+): sidebar expandido con labels (ancho 240px).
+  - TopBar siempre visible (sticky top-0 z-30) con altura 56px
+    en móvil, 64px en desktop.
+  - Contenido principal con padding x-4 (móvil), x-6 (md), x-8 (lg).
+
+KPI CARDS
+  - <sm: 1 columna (grid-cols-1).
+  - sm-md: 2 columnas (grid-cols-2).
+  - lg: 4 columnas (grid-cols-4).
+  - El texto del valor escala con clamp() o utilities Tailwind
+    text-xl sm:text-2xl lg:text-3xl.
+
+GRÁFICAS RECHARTS
+  - Envolver SIEMPRE en <ResponsiveContainer width="100%" height="..."/>.
+  - Altura por breakpoint:
+      móvil:    240px
+      md:       320px
+      lg:       400px
+  - En móvil ocultar leyenda interna; mostrarla como chips
+    clickables ABAJO del gráfico (componente `<ChartLegend>` propio).
+  - Tooltips Recharts deben respetar el viewport: usar
+    `wrapperStyle={{ pointerEvents: 'auto' }}` y `position` adaptado.
+  - Ejes: en móvil reducir ticks (interval="preserveStartEnd")
+    y usar `tickFormatter` corto (ej. "ene'12" en lugar de
+    "enero 2012").
+
+TABLAS (Tanstack Table)
+  - <md: usar el patrón "card list" — cada fila se renderiza
+    como una tarjeta apilada con etiqueta:valor. NO tabla
+    horizontal con scroll en móvil.
+  - md-lg: tabla con scroll horizontal envuelta en
+    `overflow-x-auto`, columnas prioritarias sticky a la
+    izquierda (fecha + serie).
+  - lg+: tabla completa, sin scroll horizontal.
+  - Componente `<DataTable>` recibe prop `mobileLayout: "cards" |
+    "scroll"` (default "cards").
+  - Definir prop `priorityColumns` para indicar qué columnas
+    persisten en mobile-cards.
+
+FORMULARIOS Y CONTROLES
+  - DateRangePicker en móvil → modal full-screen al hacer tap.
+  - SeriesToggle en móvil → bottom-sheet o drawer.
+  - Botones con altura mínima 44px (target táctil).
+  - Inputs y selects con `text-base` mínimo (16px) para evitar
+    zoom automático en iOS.
+
+NAVEGACIÓN
+  - Móvil: opcionalmente bottom-tab bar con las 4 vistas más
+    usadas (Dashboard, Estrategias, Métricas, Costes). Resto en
+    el drawer.
+  - Tablet+: sólo sidebar.
+
+TIPOGRAFÍA
+  - Base 16px en móvil, 14px en desktop densos.
+  - Headings escalan: h1 text-2xl sm:text-3xl lg:text-4xl.
+  - line-height generoso (1.5+) en cuerpos de texto.
+
+IMÁGENES Y SVG
+  - Sin imágenes raster fijas. Cualquier ícono → lucide-react o
+    SVG inline. NO usar tamaños en px hardcodeados; usar
+    utilities Tailwind w-4 h-4, etc.
+
+DENSIDAD DE INFORMACIÓN
+  - Ocultar columnas secundarias en móvil mediante
+    `priorityColumns` o utility Tailwind hidden md:table-cell.
+  - El Dashboard en móvil muestra UNA gráfica grande arriba
+    (Wealth) + KPIs apilados; el resto se accede vía scroll.
+
+PERFORMANCE EN MÓVIL
+  - Reducir cantidad de puntos en gráficas si el viewport es
+    móvil: down-sample a frecuencia trimestral cuando hay >120
+    puntos. El usuario puede pulsar "Ver todos" para forzar
+    full-resolution.
+  - Lazy-load de gráficas pesadas con IntersectionObserver
+    (no renderizar hasta que entren en viewport).
+
+ACCESIBILIDAD MÓVIL
+  - Targets táctiles ≥ 44×44 px.
+  - Foco visible al navegar con teclado externo (Bluetooth).
+  - Soporte de gesture: pinch-zoom NO bloqueado en CSS.
+
+TESTS RESPONSIVE OBLIGATORIOS
+  - Verificar manualmente en Chrome DevTools en perfiles:
+      iPhone SE (375×667), iPhone 14 (390×844),
+      iPad (768×1024), Desktop 1440.
+  - Cada vista debe pasar Lighthouse mobile con score ≥ 90 en
+    Accessibility y ≥ 80 en Performance.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+15. FORMATEO DE VALORES (lib/format.ts)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  formatPct(x, decimals=2)   → "12.34%"
+  formatUSD(x)               → "$1,234,567"
+  formatNumber(x, decimals)  → "1,234.56"
+  formatDate(iso)            → "ene 2024"  (locale es-ES)
+  formatBeta(x)              → "1.23" (3 dec si |x|<10, 2 si más)
+  formatNullable(x, fn)      → "—" si null, fn(x) si no
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+16. ESTADOS DE CARGA Y ERROR
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - Skeleton placeholders mientras carga el JSON (no spinners).
+  - ErrorBoundary global en App: si Zod falla → pantalla de
+    "Datos inválidos: <path>" con botón "Reintentar".
+  - Si manifest.json no existe → mensaje "Ejecuta primero
+    `python excel_to_json.py`".
+  - Vacío de datos en una serie → texto "Sin datos disponibles".
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+17. PACKAGE.JSON — DEPENDENCIAS EXACTAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+dependencies:
+  react ^18.3
+  react-dom ^18.3
+  react-router-dom ^6.26
+  recharts ^2.12
+  zustand ^4.5
+  zod ^3.23
+  @tanstack/react-table ^8.20
+  clsx ^2.1
+  date-fns ^3.6
+
+devDependencies:
+  vite ^5.4
+  @vitejs/plugin-react ^4.3
+  typescript ^5.5
+  tailwindcss ^3.4
+  postcss ^8.4
+  autoprefixer ^10.4
+  @types/react ^18.3
+  @types/react-dom ^18.3
+  eslint ^9
+  @typescript-eslint/eslint-plugin ^8
+  @typescript-eslint/parser ^8
+  prettier ^3.3
+
+scripts:
+  "dev":          "vite"
+  "build":        "tsc -b && vite build"
+  "preview":      "vite preview"
+  "lint":         "eslint src --ext .ts,.tsx"
+  "format":       "prettier -w src"
+  "convert-data": "python scripts/excel_to_json.py
+                    --consolidated ../output/quant_results.xlsx
+                    --debug-dir ../output/debug/
+                    --out ./public/data/"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+18. CALIDAD DE CÓDIGO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - tsconfig: "strict": true, "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true.
+  - ESLint con plugin TS y React Hooks.
+  - Prettier 3 con singleQuote, semi, trailingComma=all.
+  - No `any`. Tipos explícitos en props.
+  - Componentes funcionales con hooks. Sin clases salvo
+    ErrorBoundary.
+  - Sin `console.log` en código de producción (sólo en
+    `api/client.ts` para errores de schema, condicionado a
+    `import.meta.env.DEV`).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+19. ESTRUCTURA DEL JSON (ejemplos)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+retornos_cartera.json:
+[
+  {
+    "fecha": "2010-02-28",
+    "r_lo": 0.034, "r_ls": 0.029,
+    "r_benchmark": 0.031, "rf_mensual": 0.0001,
+    "wealth_lo": 1034000, "wealth_ls": 1029000,
+    "wealth_benchmark": 1031000,
+    "excess_lo": 0.0339, "excess_ls": 0.0289
+  },
+  ...
+]
+
+hedge_ratio.json:
+[
+  {
+    "fecha": "2012-02-29",
+    "beta_lo": 1.05, "beta_ls": -3.78,
+    "flag_short_window_lo": true,
+    "flag_short_window_ls": true
+  },
+  ...
+]
+
+bsm_pricing.json:
+[
+  {
+    "fecha": "2010-02-28",
+    "s": 1100.5, "k_put": 1045.5, "k_call": 1155.5,
+    "t": 0.0833, "sigma_vix": 0.234, "r_cont_anual": 0.001,
+    "q": 0.0,
+    "put_price": 12.4, "call_price": 18.9,
+    "delta_put": -0.42, "delta_call": 0.58,
+    "q_source": "zero", "sigma_source": "VIX", "rf_source": "FRED"
+  },
+  ...
+]
+
+NOTA: las estrategias "sin cobertura" (lo_base y ls_base) NO tienen
+fichero JSON dedicado. Su vista de detalle se compone agregando
+datos ya existentes en otros datasets:
+  - serie temporal r/wealth     ← retornos_cartera.json
+  - fallback, sum_pesos, gross  ← pesos_lo.json / pesos_ls.json
+  - métricas resumen            ← metricas.json (columnas LO / LS)
+  - Hedge_Ratio_medio           ← hedge_ratio.json (medias de β)
+La id de ruta es lo_base / ls_base; el componente detecta el caso
+y oculta cualquier columna o KPI específico de cobertura.
+
+estrategias/pp_lo.json:
+[
+  {
+    "fecha": "2012-02-29",
+    "r_cartera_base": 0.012, "r_estrategia": 0.011,
+    "wealth_acumulado": 1234567,
+    "beta_mes": 1.05, "abs_beta_mes": 1.05,
+    "direccion": "estandar",
+    "cobertura_aplicada": true, "motivo": "",
+    "n_contratos": 6,
+    "prima_pagada_usd": 7440, "prima_cobrada_usd": 0,
+    "payoff_opcion_usd": 0,
+    "prima_neta_usd": 7440, "coste_pct_cartera": 0.6,
+    "s_inicio_mes": 1100.5, "s_fin_mes": 1115.0,
+    "k_put_efectiva": 1045.5, "k_call_efectiva": 1155.5,
+    "sigma_vix": 0.234, "opcion_itm": false
+  },
+  ...
+]
+
+metricas.json:
+{
+  "series": ["Benchmark","LO","LS","LO_PP","LS_PP",
+             "LO_CC","LS_CC","LO_Col","LS_Col"],
+  "metricas": [
+    {"id": "Retorno_Total",       "valores": [0.31, 0.45, ...]},
+    {"id": "CAGR",                "valores": [0.082, 0.097, ...]},
+    {"id": "Vol_Anual",           "valores": [0.15, 0.16, ...]},
+    {"id": "Sharpe_FRED",         "valores": [0.55, 0.61, ...]},
+    {"id": "MaxDD",               "valores": [0.32, 0.27, ...]},
+    {"id": "Calmar",              "valores": [0.26, 0.36, ...]},
+    {"id": "TE_mean",             "valores": [0.0, 0.001, ...]},
+    {"id": "TE_std",              "valores": [0.0, 0.012, ...]},
+    {"id": "Hedge_Ratio_medio",   "valores": [1.0, 0.98, ...]},
+    {"id": "Meses_dir_invertida", "valores": [null, null, 0, 8, ...]},
+    {"id": "Meses_sin_cobertura", "valores": [null, null, null, 14, ...]},
+    {"id": "Coste_Total_Primas_USD","valores": [null, null, null, 12345, ...]},
+    {"id": "Drag_Total_Pct",      "valores": [null, null, null, 1.23, ...]}
+  ]
+}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+20. VALIDACIÓN VISUAL Y TESTS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - Smoke test: `npm run build` debe pasar sin warnings de TS.
+  - `npm run lint` con cero errores.
+  - Test manual: en cada vista, al cambiar de rango, los datos se
+    re-filtran sin recargar página.
+  - Test manual responsive: cada vista probada en al menos
+    iPhone SE (375), iPad (768) y Desktop 1440 desde DevTools.
+    Sin scroll horizontal indeseado, sin texto truncado,
+    sin elementos solapados. Si una gráfica no es legible en
+    móvil, simplificarla o sustituirla por KPIs equivalentes.
+  - Test manual: deshabilitar JS muestra mensaje "Esta aplicación
+    requiere JavaScript activado".
+  - Test de carga: arrancar `npm run dev` con un manifest.json
+    falso → debe mostrarse el ErrorBoundary, no pantalla en blanco.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+21. PROHIBICIONES ABSOLUTAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  - NO Redux, MobX, Recoil ni Jotai. Sólo Zustand.
+  - NO Material-UI, Chakra, Ant Design. Sólo Tailwind + componentes
+    propios.
+  - NO ssr, NO Next.js. Es una SPA estática.
+  - NO librerías de fetching (axios, swr, react-query). `fetch`
+    nativo + cache propio en `api/client.ts`.
+  - NO datos hardcodeados en componentes (excepto strings de
+    interfaz).
+  - NO formatear números con `toFixed` directamente; usar las
+    funciones de `lib/format.ts`.
+  - NO valores absolutos sin contexto: cada KPI muestra unidad y
+    serie de referencia.
+  - NO mockear datos en producción. Si manifest no existe, mostrar
+    pantalla de instrucciones, no datos sintéticos.
+  - NO usar `dangerouslySetInnerHTML` salvo para el contenido del
+    DocsPage parseado desde el JSON (en cuyo caso sanitizar con
+    DOMPurify).
+  - NO romper el build con `console.log` o `debugger`.
+  - NO usar widths o heights en píxeles fijos para layouts
+    (excepto avatares e iconos). Usar utilities Tailwind
+    responsive (w-full, max-w-*, h-screen, h-[clamp(...)]).
+  - NO renderizar tabla horizontal con scroll en mobile sin
+    fallback a card-list.
+  - NO depender de hover para mostrar información crítica
+    (no existe en táctil); todo dato esencial debe ser visible
+    o accesible por tap/click.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+22. ENTREGA ESPERADA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Al terminar:
+  1. `npm install && npm run convert-data && npm run dev`
+     levanta la aplicación en http://localhost:5173.
+  2. Todas las vistas cargan sus JSON sin errores.
+  3. `npm run build` produce un bundle en `dist/` desplegable.
+  4. README en `webapp/README.md` con instrucciones.
+  5. Los nombres de columnas del JSON coinciden 1:1 con el
+     convertidor Python — cualquier desincronía es un bug.
