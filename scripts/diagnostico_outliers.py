@@ -1,85 +1,190 @@
 """
 diagnostico_outliers.py
 =======================
-Genera un diagnóstico exhaustivo de retornos mensuales con |r| > 1.0
-detectados en el pipeline `quant_pipeline.py`.
+Diagnóstico exhaustivo de retornos mensuales con |r| > 1.0.
 
-NO modifica los datos. Solo produce trazabilidad y clasificación
-metodológica para revisión humana antes de aplicar cualquier filtro.
+Versión 2 — clasificación con separación rigurosa entre:
+  - causa_directa_outlier: qué pasó EN esa fecha concreta.
+  - causa_general_sospecha_serie: patrón global de la serie del ticker.
+  - evento_corporativo: solo si verificablemente relacionado.
 
-Output:
-  output/debug/_outliers_diagnostico.xlsx con 9 hojas:
-    1. Outliers_Completos
-    2. Resumen_por_Ticker
-    3. Resumen_por_Mes
-    4. Categoria_A_Datos_Invalidos
-    5. Categoria_B_Eventos_Mal_Ajustados
-    6. Categoria_C_Movimientos_Reales
-    7. Categoria_D_Dudosos
-    8. Septiembre_2012_Diagnostico
-    9. Decisiones_Metodologicas
+NO modifica datos. NO ejecuta el filtro. Solo trazabilidad y clasificación
+auditable según las reglas de docs/rules.md.
 
-Uso:
-  python scripts/diagnostico_outliers.py
+Output: output/debug/_outliers_diagnostico.xlsx con 10 hojas.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-import json
 import pandas as pd
 import numpy as np
 
 
-# ----------------------------------------------------------------------------
-# Configuración
-# ----------------------------------------------------------------------------
-
 ROOT = Path(__file__).resolve().parents[1]
-THRESHOLD = 1.0  # |r| > 1.0 (100% mensual)
+THRESHOLD = 1.0
 
 
-# Tabla de eventos corporativos verificables (curada manualmente).
-# Formato: ticker -> (descripcion, fecha_evento_iso_o_None, tipo)
-# tipos: M&A | LBO | merger | bankruptcy | spin-off | reverse_split |
-#        reorg | meme | recovery | corporate_news | IPO_recent |
-#        sector_rally | unclear
+# ----------------------------------------------------------------------------
+# 1. Eventos corporativos verificables (delistings, M&A, splits, etc.)
+#    Se usan SOLO para evaluar contaminación general de la serie.
+# ----------------------------------------------------------------------------
 EVENTOS_CORPORATIVOS = {
-    "CBE":  ("Cooper Industries adquirida por Eaton Corp",                "2012-11-30", "M&A"),
-    "TIE":  ("Titanium Metals adquirida por Precision Castparts",         "2012-12-19", "M&A"),
-    "MEE":  ("Massey Energy adquirida por Alpha Natural Resources",       "2011-06-01", "M&A"),
-    "CPWR": ("Compuware privatizada por Thoma Bravo",                     "2014-12-15", "LBO"),
-    "BMC":  ("BMC Software privatizada por Bain+Golden Gate",             "2013-09-10", "LBO"),
-    "PBG":  ("Pepsi Bottling Group adquirida por PepsiCo",                "2010-02-26", "M&A"),
-    "EP":   ("El Paso Corp adquirida por Kinder Morgan",                  "2012-05-25", "M&A"),
-    "MI":   ("Marshall & Ilsley adquirida por BMO Harris",                "2011-07-05", "M&A"),
-    "GR":   ("Goodrich Corp adquirida por United Technologies",           "2012-07-26", "M&A"),
-    "TEG":  ("Integrys Energy adquirida por Wisconsin Energy (→WEC)",     "2015-06-29", "M&A"),
-    "STI":  ("SunTrust Banks merge con BB&T → Truist",                    "2019-12-06", "merger"),
-    "COL":  ("Rockwell Collins adquirida por United Technologies",        "2018-11-26", "M&A"),
-    "KG":   ("King Pharmaceuticals adquirida por Pfizer",                 "2011-02-28", "M&A"),
-    "TE":   ("TECO Energy adquirida por Emera",                           "2016-07-01", "M&A"),
-    "HAR":  ("Harman International adquirida por Samsung Electronics",    "2017-03-10", "M&A"),
-    "PTV":  ("Pactiv Corp delisted",                                      "2010-11-16", "M&A"),
-    "BBBY": ("Bed Bath & Beyond entró en Chapter 11",                     "2023-04-23", "bankruptcy"),
-    "LUMN": ("Lumen Technologies — reorganización deuda",                 None,         "reorg"),
-    "SNDK": ("SanDisk — spin-off de Western Digital",                     "2025-02-21", "spin-off"),
-    "OGN":  ("Organon — spin-off de Merck",                               "2021-06-03", "spin-off"),
-    "NBR":  ("Nabors Industries — reverse split",                         None,         "reverse_split"),
-    "APA":  ("APA Corp — reorganización Apache",                          "2021-03-01", "reorg"),
-    "INTC": ("Intel — anomalía abr-2026 sin causa documentada",           None,         "unclear"),
-    # Movimientos reales:
-    "GME":  ("GameStop short squeeze (ene-2021, may-2024)",               None,         "meme"),
-    "CVNA": ("Carvana — rebote meme tras casi-quiebra (2023)",            None,         "recovery"),
-    "MRNA": ("Moderna — anuncio eficacia vacuna COVID-19",                "2020-11-16", "corporate_news"),
-    "PLTR": ("Palantir — primer mes post-IPO direct listing",             "2020-09-30", "IPO_recent"),
-    "SMCI": ("Super Micro Computer — boom IA con Nvidia",                 None,         "sector_rally"),
-    "NKTR": ("Nektar Therapeutics — resultados trial clínico",            None,         "corporate_news"),
-    "ENPH": ("Enphase Energy — boom solar 2020",                          None,         "sector_rally"),
-    "RIG":  ("Transocean — rebote petróleo post-COVID",                   "2020-11",    "sector_rally"),
-    "RRC":  ("Range Resources — rebote gas/petróleo COVID",               "2020-04",    "sector_rally"),
-    "EQT":  ("EQT Corp — rebote gas natural COVID",                       "2020-04",    "sector_rally"),
-    "COTY": ("Coty — rebote consumo discrecional COVID",                  "2020-11",    "sector_rally"),
+    "CBE":  {"desc": "Cooper Industries adquirida por Eaton Corp",
+             "fecha": "2012-11-30", "tipo": "M&A"},
+    "TIE":  {"desc": "Titanium Metals adquirida por Precision Castparts",
+             "fecha": "2012-12-19", "tipo": "M&A"},
+    "MEE":  {"desc": "Massey Energy adquirida por Alpha Natural Resources",
+             "fecha": "2011-06-01", "tipo": "M&A"},
+    "CPWR": {"desc": "Compuware privatizada por Thoma Bravo",
+             "fecha": "2014-12-15", "tipo": "LBO"},
+    "BMC":  {"desc": "BMC Software privatizada por Bain+Golden Gate",
+             "fecha": "2013-09-10", "tipo": "LBO"},
+    "PBG":  {"desc": "Pepsi Bottling Group adquirida por PepsiCo",
+             "fecha": "2010-02-26", "tipo": "M&A"},
+    "EP":   {"desc": "El Paso Corp adquirida por Kinder Morgan",
+             "fecha": "2012-05-25", "tipo": "M&A"},
+    "MI":   {"desc": "Marshall & Ilsley adquirida por BMO Harris",
+             "fecha": "2011-07-05", "tipo": "M&A"},
+    "GR":   {"desc": "Goodrich Corp adquirida por United Technologies",
+             "fecha": "2012-07-26", "tipo": "M&A"},
+    "TEG":  {"desc": "Integrys Energy adquirida por Wisconsin Energy",
+             "fecha": "2015-06-29", "tipo": "M&A"},
+    "STI":  {"desc": "SunTrust Banks merge con BB&T → Truist",
+             "fecha": "2019-12-06", "tipo": "merger"},
+    "COL":  {"desc": "Rockwell Collins adquirida por United Technologies",
+             "fecha": "2018-11-26", "tipo": "M&A"},
+    "KG":   {"desc": "King Pharmaceuticals adquirida por Pfizer",
+             "fecha": "2011-02-28", "tipo": "M&A"},
+    "TE":   {"desc": "TECO Energy adquirida por Emera",
+             "fecha": "2016-07-01", "tipo": "M&A"},
+    "HAR":  {"desc": "Harman International adquirida por Samsung",
+             "fecha": "2017-03-10", "tipo": "M&A"},
+    "PTV":  {"desc": "Pactiv Corp delisted",
+             "fecha": "2010-11-16", "tipo": "M&A"},
+    "BBBY": {"desc": "Bed Bath & Beyond Chapter 11",
+             "fecha": "2023-04-23", "tipo": "bankruptcy"},
+    "LUMN": {"desc": "Lumen Technologies — reorganización deuda",
+             "fecha": None, "tipo": "reorg"},
+    "SNDK": {"desc": "SanDisk — spin-off de Western Digital",
+             "fecha": "2025-02-21", "tipo": "spin-off"},
+    "OGN":  {"desc": "Organon — spin-off de Merck",
+             "fecha": "2021-06-03", "tipo": "spin-off"},
+    "NBR":  {"desc": "Nabors Industries — reverse split",
+             "fecha": None, "tipo": "reverse_split"},
+    "APA":  {"desc": "APA Corp — reorganización Apache",
+             "fecha": "2021-03-01", "tipo": "reorg"},
+    "INTC": {"desc": "Intel — anomalía 2026-04 sin causa documentada",
+             "fecha": None, "tipo": "unclear"},
+}
+
+
+# ----------------------------------------------------------------------------
+# 2. Causas DIRECTAS verificadas para outliers específicos.
+#    Solo se aceptan eventos COETÁNEOS al outlier (±60 días) o causas
+#    de mercado documentables ese mes. Se separa por (ticker, año-mes)
+#    para máxima trazabilidad.
+# ----------------------------------------------------------------------------
+# Estructura: (ticker, "YYYY-MM") -> dict con desc, tipo, confianza
+CAUSAS_DIRECTAS_VERIFICADAS = {
+    # --- Movimientos reales con causa documentada en la fecha exacta ---
+    ("GME", "2021-01"): {
+        "desc": "Short squeeze GameStop (r/wallstreetbets, ene-2021)",
+        "tipo": "meme",
+        "confianza": "alto",
+        "fuente": "Evento de mercado ampliamente documentado en prensa",
+    },
+    ("GME", "2024-05"): {
+        "desc": "Segundo squeeze GameStop (Roaring Kitty, may-2024)",
+        "tipo": "meme",
+        "confianza": "alto",
+        "fuente": "Movimiento documentado en prensa financiera",
+    },
+    ("MRNA", "2020-11"): {
+        "desc": "Anuncio eficacia vacuna COVID-19 (16-nov-2020)",
+        "tipo": "corporate_news",
+        "confianza": "alto",
+        "fuente": "Fase III trial results, comunicado oficial Moderna",
+    },
+    ("PLTR", "2020-11"): {
+        "desc": "Primer mes completo post-direct-listing (debut 30-sep-2020)",
+        "tipo": "IPO_recent",
+        "confianza": "alto",
+        "fuente": "IPO/direct listing reciente, momentum tras debut",
+    },
+    ("CVNA", "2023-01"): {
+        "desc": "Rebote tras casi-quiebra Q4-2022 + cobertura de cortos",
+        "tipo": "recovery",
+        "confianza": "alto",
+        "fuente": "Movimiento documentado tras crisis liquidez Carvana",
+    },
+    ("CVNA", "2023-06"): {
+        "desc": "Continuación rally tras restructuring deuda Q2-2023",
+        "tipo": "recovery",
+        "confianza": "alto",
+        "fuente": "Rally post-anuncio refinanciación deuda",
+    },
+    ("SMCI", "2023-05"): {
+        "desc": "Resultados Q3-2023 + boom IA tras lanzamiento Nvidia H100",
+        "tipo": "corporate_news",
+        "confianza": "alto",
+        "fuente": "Earnings beat + tema IA/Nvidia mayo 2023",
+    },
+    ("RIG",  "2020-11"): {
+        "desc": "Rebote sector petróleo post-vacunas COVID",
+        "tipo": "sector_rally",
+        "confianza": "alto",
+        "fuente": "Rally energía nov-2020 (anuncios vacunas Pfizer/Moderna)",
+    },
+    ("RRC",  "2020-04"): {
+        "desc": "Rebote gas natural tras mínimos COVID",
+        "tipo": "sector_rally",
+        "confianza": "medio",
+        "fuente": "Rebote energía abr-2020",
+    },
+    ("EQT",  "2020-04"): {
+        "desc": "Rebote gas natural tras mínimos COVID",
+        "tipo": "sector_rally",
+        "confianza": "medio",
+        "fuente": "Rebote energía abr-2020",
+    },
+    ("COTY", "2020-11"): {
+        "desc": "Rebote consumo discrecional + vacunas COVID",
+        "tipo": "sector_rally",
+        "confianza": "medio",
+        "fuente": "Rally consumo nov-2020",
+    },
+    # --- Casos previamente clasificados como C que NO tienen evento
+    #     coetáneo verificable: se reclasifican como D (dudosos) ---
+    ("CVNA", "2017-06"): {
+        "desc": "SIN CAUSA COETÁNEA VERIFICABLE — outlier en 2017 no puede "
+                "explicarse por la crisis de 2023. Investigar en TFG.",
+        "tipo": "no_determinada",
+        "confianza": "bajo",
+        "fuente": "No se identifica evento corporativo ni de mercado en jun-2017",
+    },
+    ("ENPH", "2015-12"): {
+        "desc": "SIN CAUSA COETÁNEA VERIFICABLE — outlier en 2015 no puede "
+                "explicarse por boom solar de 2020. Posible error de ajuste.",
+        "tipo": "no_determinada",
+        "confianza": "bajo",
+        "fuente": "No se identifica evento documentable en dic-2015",
+    },
+    ("NKTR", "2017-11"): {
+        "desc": "SIN CAUSA COETÁNEA VERIFICABLE EN PRIMERA INSTANCIA — "
+                "podría tratarse de resultados de trial clínico fase II "
+                "(NKTR-181) en Q4-2017, pero requiere verificación.",
+        "tipo": "no_determinada",
+        "confianza": "bajo",
+        "fuente": "Posible noticia farmacéutica nov-2017, sin verificación",
+    },
+    ("NKTR", "2025-06"): {
+        "desc": "SIN CAUSA COETÁNEA VERIFICABLE — requiere búsqueda de "
+                "noticia específica (resultados trial, partnership, etc.).",
+        "tipo": "no_determinada",
+        "confianza": "bajo",
+        "fuente": "Necesita verificación manual",
+    },
 }
 
 
@@ -88,7 +193,6 @@ EVENTOS_CORPORATIVOS = {
 # ----------------------------------------------------------------------------
 
 def cargar_universo() -> pd.DataFrame:
-    """Lee CSV de universo. Devuelve DataFrame con columna `year`."""
     path = ROOT / "data/metadata/sp500_jan1_2010_2026_combined.csv"
     df = pd.read_csv(path)
     df["date"] = pd.to_datetime(df["date"])
@@ -97,15 +201,10 @@ def cargar_universo() -> pd.DataFrame:
 
 
 def universo_por_anio(univ: pd.DataFrame) -> dict:
-    """{ year: set(tickers) }"""
-    out = {}
-    for year, sub in univ.groupby("year"):
-        out[int(year)] = set(sub["symbol"].tolist())
-    return out
+    return {int(y): set(s["symbol"]) for y, s in univ.groupby("year")}
 
 
 def cargar_retornos_mensuales() -> pd.DataFrame:
-    """Lee retornos mensuales del Excel intermedio de Fase 1."""
     path = ROOT / "output/debug/fase1_retornos_mensuales.xlsx"
     df = pd.read_excel(path, sheet_name="Retornos_Mensuales", index_col=0)
     df.index = pd.to_datetime(df.index)
@@ -113,7 +212,6 @@ def cargar_retornos_mensuales() -> pd.DataFrame:
 
 
 def cargar_precios_mensuales() -> pd.DataFrame:
-    """Lee precios mensuales del Excel intermedio de Fase 1."""
     path = ROOT / "output/debug/fase1_retornos_mensuales.xlsx"
     df = pd.read_excel(path, sheet_name="Precios_Mensuales", index_col=0)
     df.index = pd.to_datetime(df.index)
@@ -121,7 +219,6 @@ def cargar_precios_mensuales() -> pd.DataFrame:
 
 
 def cargar_parquet(ticker: str):
-    """Devuelve (precio_diario_close: Series, volumen_diario: Series) o (None, None)."""
     path = ROOT / "data/raw" / f"{ticker}.parquet"
     if not path.exists():
         return None, None
@@ -131,17 +228,10 @@ def cargar_parquet(ticker: str):
         df = df.set_index("Date").sort_index()
     if "Close" not in df.columns:
         return None, None
-    s = df["Close"].dropna()
-    v = df["Volume"] if "Volume" in df.columns else pd.Series(dtype=float)
-    return s, v
+    return df["Close"].dropna(), df.get("Volume", pd.Series(dtype=float))
 
-
-# ----------------------------------------------------------------------------
-# Detección de outliers
-# ----------------------------------------------------------------------------
 
 def detectar_outliers(retornos: pd.DataFrame, threshold: float) -> pd.DataFrame:
-    """Lista de (ticker, fecha, retorno) con |r| > threshold."""
     rows = []
     excluir = {"rf_mensual", "^GSPC"}
     for col in retornos.columns:
@@ -150,36 +240,47 @@ def detectar_outliers(retornos: pd.DataFrame, threshold: float) -> pd.DataFrame:
         s = retornos[col]
         bad = s[s.abs() > threshold]
         for fecha, r in bad.items():
-            rows.append({
-                "ticker": col,
-                "fecha": fecha,
-                "retorno_mensual": float(r),
-            })
+            rows.append({"ticker": col, "fecha": fecha,
+                         "retorno_mensual": float(r)})
     return pd.DataFrame(rows).sort_values(["ticker", "fecha"]).reset_index(drop=True)
 
 
 # ----------------------------------------------------------------------------
-# Enriquecimiento de cada outlier con metadatos
+# Enriquecimiento: separa causa directa vs general
 # ----------------------------------------------------------------------------
+
+def _comparar_evento(ticker: str, fecha_outlier: pd.Timestamp,
+                     evento: dict | None) -> tuple:
+    """Devuelve (es_anterior_o_contemporaneo, explica_directamente).
+
+    Reglas:
+      - es_anterior_o_contemporaneo: True si la fecha del evento es
+        ≤ fecha_outlier + 30 días (incluye contemporáneo).
+      - explica_directamente: True si |evento - outlier| ≤ 60 días.
+    """
+    if evento is None or evento.get("fecha") is None:
+        return None, False
+    try:
+        fev = pd.Timestamp(evento["fecha"])
+    except (ValueError, TypeError):
+        return None, False
+    delta_dias = (fecha_outlier - fev).days
+    es_anterior = delta_dias >= -30  # evento ≤ fecha_outlier + 30
+    explica = abs(delta_dias) <= 60
+    return bool(es_anterior), bool(explica)
+
 
 def enriquecer_outlier(row: dict,
                        precios_mensuales: pd.DataFrame,
                        universo_csv: pd.DataFrame,
                        universo_anios: dict) -> dict:
-    """Añade metadatos a cada outlier:
-       precio_anterior, precio_actual, precio_posterior,
-       volumen_mes, sector, listado_en_fecha, evento_corporativo,
-       p_min_serie, p_max_serie, ratio_pmax_pmin, n_saltos_diarios,
-       data_inicio, data_fin.
-    """
     ticker = row["ticker"]
     fecha = row["fecha"]
+    ym = fecha.strftime("%Y-%m")
 
     # Precios mensuales antes/después
     if ticker in precios_mensuales.columns:
         s_m = precios_mensuales[ticker].dropna().sort_index()
-        idx = s_m.index.searchsorted(fecha)
-        # `fecha` es el cierre de mes — buscar exactamente
         if fecha in s_m.index:
             p_actual = float(s_m.loc[fecha])
             pos = list(s_m.index).index(fecha)
@@ -192,12 +293,11 @@ def enriquecer_outlier(row: dict,
 
     # Datos del parquet diario
     s_d, v_d = cargar_parquet(ticker)
-    saltos_locales = 0  # saltos en ventana ±30 días del outlier
+    saltos_locales = 0
     if s_d is not None and len(s_d):
         p_min_serie = float(s_d.min())
         p_max_serie = float(s_d.max())
         ratio = p_max_serie / p_min_serie if p_min_serie > 0 else np.inf
-        # Volumen mes (suma del mes)
         if v_d is not None and len(v_d):
             v_mes = v_d.loc[(v_d.index.year == fecha.year) &
                             (v_d.index.month == fecha.month)]
@@ -206,52 +306,47 @@ def enriquecer_outlier(row: dict,
             volumen_mes = np.nan
         data_inicio = s_d.index.min().date().isoformat()
         data_fin = s_d.index.max().date().isoformat()
-        # Saltos diarios — globales y locales
         dr = s_d / s_d.shift(1)
-        n_saltos = int(((dr > 5) | (dr < 0.2)).sum())
-        # Saltos locales (±30 días alrededor del outlier)
+        n_saltos_global = int(((dr > 5) | (dr < 0.2)).sum())
         ventana = dr.loc[fecha - pd.Timedelta(days=30):
                          fecha + pd.Timedelta(days=30)]
         saltos_locales = int(((ventana > 5) | (ventana < 0.2)).sum())
-        # listado_segun_serie_diaria: la fecha del outlier debe caer
-        # dentro del rango de la serie y NO debe haber saltos absurdos
-        # cerca del outlier
         in_range = (s_d.index.min() <= fecha <= s_d.index.max())
         listado_serie = bool(in_range and saltos_locales == 0)
     else:
         p_min_serie = p_max_serie = ratio = volumen_mes = np.nan
         data_inicio = data_fin = None
-        n_saltos = 0
+        n_saltos_global = 0
         listado_serie = False
 
-    # Listado según CSV (universo del año o año siguiente, porque CSV
-    # son snapshots anuales y una empresa que entra al SPX a mitad de
-    # año X aparece en el snapshot de enero X+1)
     year = fecha.year
     listado_csv = (ticker in universo_anios.get(year, set()) or
                    ticker in universo_anios.get(year + 1, set()))
-
-    # listado_en_fecha definitivo: True si CUALQUIERA de las dos
-    # verificaciones lo confirma. La serie diaria es más precisa pero
-    # el CSV captura entradas al índice (CVNA en SPX desde 2021 aunque
-    # cotice desde 2017).
     listado = listado_csv or listado_serie
 
-    # Sector / nombre del CSV (assetClass como proxy)
     info_csv = universo_csv[universo_csv["symbol"] == ticker]
     if len(info_csv):
         nombre = str(info_csv.iloc[0]["name"])
-        sector = str(info_csv.iloc[0]["assetClass"])  # solo Equity en este universo
+        sector = str(info_csv.iloc[0]["assetClass"])
     else:
         nombre = "(no en CSV)"
         sector = "(desconocido)"
 
-    # Evento corporativo
+    # Evento corporativo del ticker (puede ser anterior, posterior o coetáneo)
     ev = EVENTOS_CORPORATIVOS.get(ticker)
     if ev:
-        evento_desc, evento_fecha, evento_tipo = ev
+        ev_desc = ev["desc"]
+        ev_fecha = ev["fecha"]
+        ev_tipo = ev["tipo"]
     else:
-        evento_desc, evento_fecha, evento_tipo = "(sin evento documentado)", None, None
+        ev_desc = "(sin evento documentado)"
+        ev_fecha = None
+        ev_tipo = None
+
+    es_anterior, explica_directamente = _comparar_evento(ticker, fecha, ev)
+
+    # Causa directa verificada (lookup por (ticker, año-mes))
+    causa_directa_info = CAUSAS_DIRECTAS_VERIFICADAS.get((ticker, ym))
 
     row.update({
         "nombre": nombre,
@@ -263,7 +358,7 @@ def enriquecer_outlier(row: dict,
         "p_min_serie": p_min_serie,
         "p_max_serie": p_max_serie,
         "ratio_pmax_pmin": ratio,
-        "n_saltos_diarios_global": n_saltos,
+        "n_saltos_diarios_global": n_saltos_global,
         "n_saltos_diarios_local_30d": saltos_locales,
         "data_inicio_serie": data_inicio,
         "data_fin_serie": data_fin,
@@ -271,29 +366,34 @@ def enriquecer_outlier(row: dict,
         "listado_csv_anual": listado_csv,
         "listado_segun_serie_diaria": listado_serie,
         "listado_en_fecha": listado,
-        "evento_corporativo": evento_desc,
-        "evento_fecha": evento_fecha,
-        "evento_tipo": evento_tipo,
+        # Evento corporativo (informativo, NO usado como causa directa
+        # salvo verificación independiente):
+        "evento_corporativo": ev_desc,
+        "evento_fecha": ev_fecha,
+        "evento_tipo": ev_tipo,
+        "evento_es_anterior_o_contemporaneo": es_anterior,
+        "evento_explica_directamente_outlier": explica_directamente,
+        # Causa directa específica (si está catalogada manualmente):
+        "causa_directa_outlier": (causa_directa_info["desc"]
+                                  if causa_directa_info else None),
+        "causa_directa_tipo": (causa_directa_info["tipo"]
+                               if causa_directa_info else None),
+        "causa_directa_fuente": (causa_directa_info.get("fuente")
+                                 if causa_directa_info else None),
+        "causa_directa_confianza": (causa_directa_info.get("confianza")
+                                    if causa_directa_info else None),
     })
     return row
 
 
 # ----------------------------------------------------------------------------
-# Clasificación metodológica
+# Clasificación con separación causa directa / contaminación general
 # ----------------------------------------------------------------------------
 
-def clasificar(row: dict) -> tuple[str, str, str]:
-    """Devuelve (categoria, decision, justificacion).
-
-    Reglas (orden importa):
-      1. Cat C primero: si hay evento real documentado + listado +
-         continuidad local (saltos<2 alrededor del outlier).
-      2. Cat A: ratio global > 100 AND saltos globales > 5 (delisting+reuso).
-      3. Cat A: NO listado + evento M&A/LBO/merger/bankruptcy.
-      4. Cat A: ratio global > 1000.
-      5. Cat B: spin-off / reverse_split / reorg explícito.
-      6. Cat B: ratio 10–1000 con saltos globales < 3 (split mal ajustado).
-      7. Cat D: resto.
+def clasificar(row: dict) -> dict:
+    """Devuelve dict con: categoria, decision, justificacion,
+    causa_general_sospecha_serie, nivel_confianza_clasificacion,
+    requiere_revision_manual.
     """
     ratio = row.get("ratio_pmax_pmin", np.nan)
     n_saltos = row.get("n_saltos_diarios_global", 0)
@@ -302,89 +402,186 @@ def clasificar(row: dict) -> tuple[str, str, str]:
     ev_tipo = row.get("evento_tipo")
     ev_desc = row.get("evento_corporativo", "")
     ev_fecha = row.get("evento_fecha")
+    ev_es_anterior = row.get("evento_es_anterior_o_contemporaneo")
+    ev_explica = row.get("evento_explica_directamente_outlier", False)
+    causa_directa = row.get("causa_directa_outlier")
+    causa_directa_tipo = row.get("causa_directa_tipo")
+    causa_directa_conf = row.get("causa_directa_confianza")
     fecha = row["fecha"]
 
-    # ---- Categoría C: movimiento real verificable (PRIORIDAD) ----
-    # Se evalúa primero para no perder casos como GME 2021 (que tiene
-    # ratio global alto por incluir el squeeze + post-squeeze, pero la
-    # ventana local del outlier es limpia).
-    real_types = ("meme", "recovery", "corporate_news",
-                  "IPO_recent", "sector_rally")
-    if ev_tipo in real_types and listado and n_saltos_local == 0:
-        return (
-            "C_movimiento_real",
-            "mantener_en_modelo_base",
-            f"Movimiento real verificable: {ev_desc}. Activo listado en "
-            f"{fecha.date()} (CSV o serie diaria continua); ventana local "
-            f"de ±30 días sin saltos diarios extremos. Se mantiene en modelo "
-            f"base; sólo se filtra en variante robusta documentada."
-        )
+    causa_general = ""
+    cat = decision = justificacion = ""
+    confianza = "medio"
+    requiere_revision = False
 
-    # ---- Categoría A: datos inválidos / corruptos ----
-    if ratio is not None and not pd.isna(ratio):
+    # ---- 1. Causa general: contaminación de serie ----
+    if not pd.isna(ratio):
         if ratio > 100 and n_saltos > 5:
-            return (
-                "A_dato_invalido",
-                "filtrar_como_dato_invalido",
-                f"Ratio P_max/P_min={ratio:.0f}x con {n_saltos} saltos diarios "
-                f"bidireccionales globales: serie contaminada por reuso de "
-                f"ticker tras delisting. Evento documentado: {ev_desc}."
+            if ev_tipo in ("M&A", "LBO", "merger", "bankruptcy") and ev_es_anterior:
+                causa_general = (
+                    f"Serie post-evento {ev_tipo} ({ev_fecha}) muestra ratio "
+                    f"P_max/P_min={ratio:.0f}x con {n_saltos} saltos diarios "
+                    f"bidireccionales: ticker reusado por la fuente tras "
+                    f"delisting. Serie completa contaminada."
+                )
+            else:
+                causa_general = (
+                    f"Patrón estadístico no fiable: ratio P_max/P_min={ratio:.0f}x "
+                    f"con {n_saltos} saltos diarios bidireccionales. Serie "
+                    f"contaminada (probable reuso de ticker o datos corruptos)."
+                )
+        elif ratio > 1000:
+            causa_general = (
+                f"Ratio P_max/P_min={ratio:.0f}x físicamente incompatible "
+                f"con un componente del SPX. Datos corruptos en la fuente."
+            )
+        elif 10 < ratio <= 100 and n_saltos <= 5:
+            causa_general = (
+                f"Ratio P_max/P_min={ratio:.0f}x sugiere split, spin-off o "
+                f"dividendo especial no ajustado correctamente."
             )
 
-    if not listado and ev_tipo in ("M&A", "LBO", "merger", "bankruptcy"):
-        return (
-            "A_dato_invalido",
-            "filtrar_como_dato_invalido",
-            f"Activo NO listado en universo en {fecha.date()} (verificación "
-            f"CSV+serie); evento corporativo {ev_tipo} ({ev_fecha}): {ev_desc}. "
-            f"Precios posteriores no representan activo invertible."
+    # ---- 2. Categoría C: movimiento real CON causa directa verificada ----
+    real_types = ("meme", "recovery", "corporate_news",
+                  "IPO_recent", "sector_rally")
+    if (causa_directa and causa_directa_tipo in real_types and
+        causa_directa_conf == "alto"):
+        cat = "C_movimiento_real"
+        decision = "excluir_solo_en_modelo_robusto"
+        justificacion = (
+            f"El movimiento es real y corresponde a un evento verificable en "
+            f"la fecha del outlier ({fecha.date()}): {causa_directa}. Activo "
+            f"listado, ventana local ±30d sin saltos extremos. Se mantiene "
+            f"en el modelo base porque representa una rentabilidad observable "
+            f"e invertible, aunque NO se interpreta como señal predictiva "
+            f"persistente. En la variante robusta puede excluirse para "
+            f"evaluar la sensibilidad del estimador mean-variance ante "
+            f"observaciones extremas idiosincráticas."
         )
+        confianza = "alto"
+        requiere_revision = False
 
-    if ratio is not None and not pd.isna(ratio) and ratio > 1000:
-        return (
-            "A_dato_invalido",
-            "filtrar_como_dato_invalido",
+    # ---- 3. Categoría C con confianza media ----
+    elif (causa_directa and causa_directa_tipo in real_types and
+          causa_directa_conf == "medio"):
+        cat = "C_movimiento_real"
+        decision = "excluir_solo_en_modelo_robusto"
+        justificacion = (
+            f"El movimiento corresponde a un rebote sectorial coherente con "
+            f"la fecha del outlier ({fecha.date()}): {causa_directa}. "
+            f"Confianza media (rebote sectorial sin anuncio corporativo "
+            f"puntual). Se mantiene en el modelo base porque representa una "
+            f"rentabilidad observable e invertible, aunque NO se interpreta "
+            f"como señal predictiva persistente. En la variante robusta "
+            f"puede excluirse para evaluar la sensibilidad del estimador "
+            f"mean-variance ante observaciones extremas idiosincráticas."
+        )
+        confianza = "medio"
+        requiere_revision = False
+
+    # ---- 4. Categoría D: causa directa documentada como NO verificable ----
+    elif causa_directa and causa_directa_tipo == "no_determinada":
+        cat = "D_dudoso"
+        decision = "filtrar_por_prudencia_caso_dudoso"
+        justificacion = (
+            f"Al no poder verificar una causa económica contemporánea ni "
+            f"descartar inconsistencia técnica, se aplica un criterio "
+            f"prudencial de exclusión, documentando explícitamente la "
+            f"incertidumbre. Detalle del caso: {causa_directa}"
+        )
+        confianza = "bajo"
+        requiere_revision = True
+
+    # ---- 5. Categoría A: ratio extremo (causa general fuerte) ----
+    elif (not pd.isna(ratio) and ratio > 100 and n_saltos > 5):
+        cat = "A_dato_invalido"
+        decision = "filtrar_como_dato_invalido"
+        justificacion = (
+            f"Patrón técnico inequívoco de serie no fiable. {causa_general} "
+            f"Independientemente de la fecha del outlier, la serie completa "
+            f"del ticker presenta inconsistencias técnicas que invalidan "
+            f"cualquier observación derivada de ella."
+        )
+        confianza = "alto"
+        requiere_revision = False
+
+    # ---- 6. Categoría A: NO listado + evento delisting ANTERIOR o coetáneo ----
+    elif (not listado and ev_tipo in ("M&A", "LBO", "merger", "bankruptcy")
+          and ev_es_anterior):
+        cat = "A_dato_invalido"
+        decision = "filtrar_como_dato_invalido"
+        justificacion = (
+            f"Activo NO listado en {fecha.date()} (ni en CSV ni serie diaria "
+            f"limpia). Evento {ev_tipo} ({ev_fecha}) anterior o contemporáneo: "
+            f"{ev_desc}. Precios posteriores son fantasma."
+        )
+        confianza = "alto"
+        requiere_revision = False
+
+    # ---- 7. Categoría A: ratio > 1000 sin más contexto ----
+    elif not pd.isna(ratio) and ratio > 1000:
+        cat = "A_dato_invalido"
+        decision = "filtrar_como_dato_invalido"
+        justificacion = (
             f"Ratio P_max/P_min={ratio:.0f}x es físicamente incompatible con "
-            f"un componente del SPX. Datos corruptos en la fuente yfinance."
+            f"un componente del SPX. Datos corruptos en la fuente."
         )
+        confianza = "alto"
+        requiere_revision = False
 
-    # ---- Categoría B: evento corporativo mal ajustado ----
-    if ev_tipo in ("spin-off", "reverse_split", "reorg"):
-        return (
-            "B_evento_mal_ajustado",
-            "filtrar_por_evento_corporativo_mal_ajustado",
+    # ---- 8. Categoría B: spin-off / reverse_split / reorg ----
+    elif ev_tipo in ("spin-off", "reverse_split", "reorg"):
+        cat = "B_evento_mal_ajustado"
+        decision = "filtrar_por_evento_corporativo_mal_ajustado"
+        justificacion = (
             f"Evento corporativo {ev_tipo} ({ev_fecha}): {ev_desc}. "
             f"yfinance no ajusta retroactivamente este tipo de evento de "
             f"forma fiable; el precio histórico previo no es comparable."
         )
+        confianza = "medio"
+        requiere_revision = False
 
-    if (ratio is not None and not pd.isna(ratio) and
-        10 < ratio <= 1000 and n_saltos < 3):
-        return (
-            "B_evento_mal_ajustado",
-            "filtrar_por_evento_corporativo_mal_ajustado",
-            f"Ratio P_max/P_min={ratio:.0f}x con pocos saltos diarios "
-            f"globales ({n_saltos}): consistente con split/spin-off/dividendo "
-            f"especial no ajustado correctamente en la serie. Evento: {ev_desc}."
+    # ---- 9. Categoría B: ratio entre 10-1000 con pocos saltos (split) ----
+    elif (not pd.isna(ratio) and 10 < ratio <= 1000 and n_saltos < 3):
+        cat = "B_evento_mal_ajustado"
+        decision = "filtrar_por_evento_corporativo_mal_ajustado"
+        justificacion = (
+            f"Patrón técnico consistente con split/spin-off/dividendo especial "
+            f"no ajustado: {causa_general}"
         )
+        confianza = "medio"
+        requiere_revision = False
 
-    # ---- Categoría D: dudoso ----
-    return (
-        "D_dudoso",
-        "filtrar_por_prudencia_caso_dudoso",
-        f"Evidencia incompleta. Ratio={ratio:.1f}x, saltos_global={n_saltos}, "
-        f"saltos_local={n_saltos_local}, listado={listado}, evento={ev_desc}. "
-        f"No es posible determinar con seguridad si es error o movimiento "
-        f"real; por prudencia se filtra en modelo base."
-    )
+    # ---- 10. Categoría D: caso residual ----
+    else:
+        cat = "D_dudoso"
+        decision = "filtrar_por_prudencia_caso_dudoso"
+        justificacion = (
+            f"Al no poder verificar una causa económica contemporánea ni "
+            f"descartar inconsistencia técnica, se aplica un criterio "
+            f"prudencial de exclusión, documentando explícitamente la "
+            f"incertidumbre. Métricas: ratio={ratio:.1f}x, "
+            f"saltos_global={n_saltos}, saltos_local={n_saltos_local}, "
+            f"listado={listado}."
+        )
+        confianza = "bajo"
+        requiere_revision = True
+
+    return {
+        "categoria": cat,
+        "decision_metodologica": decision,
+        "justificacion": justificacion,
+        "causa_general_sospecha_serie": causa_general or "(serie sin patrón sospechoso global)",
+        "nivel_confianza_clasificacion": confianza,
+        "requiere_revision_manual": requiere_revision,
+    }
 
 
 # ----------------------------------------------------------------------------
-# Análisis temporal y específico
+# Resúmenes
 # ----------------------------------------------------------------------------
 
 def resumen_por_mes(df: pd.DataFrame) -> pd.DataFrame:
-    """Agregación mensual de outliers."""
     df = df.copy()
     df["mes"] = df["fecha"].dt.to_period("M").astype(str)
     rows = []
@@ -405,32 +602,33 @@ def resumen_por_mes(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def resumen_por_ticker(df: pd.DataFrame) -> pd.DataFrame:
-    """Agregación por ticker."""
     rows = []
     for ticker, g in df.groupby("ticker"):
         cat_dom = g["categoria"].mode().iloc[0]
         dec_dom = g["decision_metodologica"].mode().iloc[0]
+        conf_dom = g["nivel_confianza_clasificacion"].mode().iloc[0]
         rows.append({
             "ticker": ticker,
             "nombre": g.iloc[0]["nombre"],
             "n_outliers": len(g),
             "categoria_dominante": cat_dom,
             "decision_dominante": dec_dom,
+            "confianza_dominante": conf_dom,
             "fecha_min": g["fecha"].min().date().isoformat(),
             "fecha_max": g["fecha"].max().date().isoformat(),
             "r_max": g["retorno_mensual"].max(),
             "r_min": g["retorno_mensual"].min(),
             "evento_corporativo": g.iloc[0]["evento_corporativo"],
+            "evento_fecha": g.iloc[0]["evento_fecha"],
             "evento_tipo": g.iloc[0]["evento_tipo"],
             "ratio_pmax_pmin": g.iloc[0]["ratio_pmax_pmin"],
             "n_saltos_diarios_global": g.iloc[0]["n_saltos_diarios_global"],
+            "n_outliers_requieren_revision": g["requiere_revision_manual"].sum(),
         })
     return pd.DataFrame(rows).sort_values("n_outliers", ascending=False)
 
 
-def diagnostico_septiembre_2012(df: pd.DataFrame) -> pd.DataFrame:
-    """Análisis del periodo donde el usuario observó variabilidad anómala."""
-    # Periodo: 2011-Q3 a 2013-Q1 (incluye sept 2012 ± 1 año)
+def diagnostico_periodo_2011_2013(df: pd.DataFrame) -> pd.DataFrame:
     mask = (df["fecha"] >= "2011-07-01") & (df["fecha"] <= "2013-03-31")
     sub = df[mask].copy().sort_values("fecha")
     if not len(sub):
@@ -445,100 +643,258 @@ def diagnostico_septiembre_2012(df: pd.DataFrame) -> pd.DataFrame:
             "listado_en_fecha": r["listado_en_fecha"],
             "evento_corporativo": r["evento_corporativo"],
             "evento_fecha": r["evento_fecha"],
-            "evento_tipo": r["evento_tipo"],
+            "evento_es_anterior_o_contemporaneo":
+                r["evento_es_anterior_o_contemporaneo"],
+            "evento_explica_directamente_outlier":
+                r["evento_explica_directamente_outlier"],
+            "causa_directa_outlier": r["causa_directa_outlier"] or "(no catalogada)",
+            "causa_general_sospecha_serie": r["causa_general_sospecha_serie"],
             "ratio_pmax_pmin": r["ratio_pmax_pmin"],
             "n_saltos_diarios_global": r["n_saltos_diarios_global"],
-            "n_saltos_diarios_local_30d": r["n_saltos_diarios_local_30d"],
             "categoria": r["categoria"],
             "decision_metodologica": r["decision_metodologica"],
-            "diagnostico_origen": _origen_dato(r),
+            "nivel_confianza_clasificacion": r["nivel_confianza_clasificacion"],
         })
     return pd.DataFrame(rows)
 
 
-def _origen_dato(r) -> str:
-    """Identifica origen probable del problema."""
-    ratio = r.get("ratio_pmax_pmin", np.nan)
-    n_saltos = r.get("n_saltos_diarios_global", 0)
-    if not pd.isna(ratio) and ratio > 100 and n_saltos > 5:
-        return "yfinance: ticker reusado tras delisting (precio fantasma)"
-    if not r["listado_en_fecha"]:
-        return "universo: ticker fuera de snapshot del año, pero parquet lo conserva"
-    if r["evento_tipo"] in ("M&A", "LBO", "merger", "bankruptcy"):
-        return "yfinance: serie continúa post-evento corporativo"
-    if r["evento_tipo"] in ("spin-off", "reverse_split"):
-        return "yfinance: ajuste de precio histórico inconsistente"
-    return "indeterminado"
-
-
 def tabla_decisiones_metodologicas() -> pd.DataFrame:
-    """Tabla resumen de las reglas aplicadas."""
     return pd.DataFrame([
         {
-            "criterio": "ratio P_max/P_min > 100x AND saltos diarios > 5",
-            "categoria": "A — Dato inválido / corrupto",
+            "criterio": "Causa directa verificada con confianza alta + tipo real",
+            "categoria": "C — Movimiento real (confianza alta)",
+            "decision": "excluir_solo_en_modelo_robusto",
+            "justificacion": (
+                "El movimiento es real y corresponde a un evento verificable "
+                "en la fecha del outlier. Se mantiene en el modelo base "
+                "porque representa una rentabilidad observable e invertible, "
+                "aunque NO se interpreta como señal predictiva persistente. "
+                "En la variante robusta puede excluirse para evaluar la "
+                "sensibilidad del estimador mean-variance ante observaciones "
+                "extremas idiosincráticas."
+            ),
+        },
+        {
+            "criterio": "Causa directa probable + tipo sector_rally + confianza media",
+            "categoria": "C — Movimiento real (confianza media)",
+            "decision": "excluir_solo_en_modelo_robusto",
+            "justificacion": (
+                "Rebote sectorial coherente con la fecha del outlier (sin "
+                "anuncio corporativo puntual). Se mantiene en el modelo "
+                "base porque representa una rentabilidad observable e "
+                "invertible, aunque NO se interpreta como señal predictiva "
+                "persistente. En la variante robusta puede excluirse."
+            ),
+        },
+        {
+            "criterio": "Causa directa marcada como no_determinada (no hay evento coetáneo)",
+            "categoria": "D — Dudoso (confianza baja)",
+            "decision": "filtrar_por_prudencia_caso_dudoso",
+            "justificacion": (
+                "Al no poder verificar una causa económica contemporánea ni "
+                "descartar inconsistencia técnica, se aplica un criterio "
+                "prudencial de exclusión, documentando explícitamente la "
+                "incertidumbre. Eventos posteriores al outlier NO se aceptan "
+                "como causa directa."
+            ),
+        },
+        {
+            "criterio": "ratio > 100x + saltos > 5 (patrón técnico inequívoco)",
+            "categoria": "A — Dato inválido (causa general)",
             "decision": "filtrar_como_dato_invalido",
             "justificacion": (
-                "Patrón inequívoco de reuso de ticker tras delisting. La serie "
-                "no representa un activo invertible. Filtrar en modelo base."
+                "La SERIE COMPLETA del ticker presenta inconsistencias técnicas. "
+                "El outlier puntual puede ser anterior al delisting, pero la "
+                "serie no es fiable como input estadístico."
             ),
         },
         {
-            "criterio": "Activo NO listado en universo de la fecha + evento M&A/LBO/merger/quiebra",
-            "categoria": "A — Dato inválido / corrupto",
+            "criterio": "NO listado + evento M&A/LBO/merger/quiebra anterior",
+            "categoria": "A — Dato inválido (post-delisting)",
             "decision": "filtrar_como_dato_invalido",
             "justificacion": (
-                "El activo no formaba parte del universo en esa fecha; precios "
-                "posteriores son fantasma. Filtrar en modelo base."
+                "El activo no formaba parte del universo invertible en esa "
+                "fecha. Datos posteriores al delisting son fantasma."
             ),
         },
         {
-            "criterio": "ratio P_max/P_min > 1000x (sin importar saltos)",
-            "categoria": "A — Dato inválido / corrupto",
+            "criterio": "ratio > 1000x",
+            "categoria": "A — Dato inválido (físicamente imposible)",
             "decision": "filtrar_como_dato_invalido",
             "justificacion": (
-                "Imposible para componente del SPX en ningún horizonte real. "
-                "Datos corruptos. Filtrar en modelo base."
+                "Ratio descomunal incompatible con un componente del SPX en "
+                "ningún horizonte realista. Datos corruptos."
             ),
         },
         {
-            "criterio": "evento_tipo ∈ {meme, recovery, corporate_news, IPO_recent, sector_rally} + listado + ratio<500 + saltos<2",
-            "categoria": "C — Movimiento real extremo",
-            "decision": "mantener_en_modelo_base",
-            "justificacion": (
-                "Movimiento real con causa pública verificable (squeeze, "
-                "noticia, IPO, sector rally). Mantener en modelo base; "
-                "filtrar SOLO en variante robusta documentada."
-            ),
-        },
-        {
-            "criterio": "evento_tipo ∈ {spin-off, reverse_split, reorg}",
-            "categoria": "B — Evento corporativo mal ajustado",
+            "criterio": "evento explícito spin-off / reverse_split / reorg",
+            "categoria": "B — Evento mal ajustado",
             "decision": "filtrar_por_evento_corporativo_mal_ajustado",
             "justificacion": (
                 "yfinance no ajusta retroactivamente este tipo de evento de "
-                "forma fiable. Filtrar en modelo base."
+                "forma fiable. Precio histórico previo no es comparable."
             ),
         },
         {
-            "criterio": "10 < ratio ≤ 1000 con saltos < 3",
-            "categoria": "B — Evento corporativo mal ajustado",
+            "criterio": "10 < ratio ≤ 1000 con saltos < 3 (patrón split sin ajustar)",
+            "categoria": "B — Evento mal ajustado (heurístico)",
             "decision": "filtrar_por_evento_corporativo_mal_ajustado",
             "justificacion": (
-                "Patrón consistente con split/spin-off/dividendo especial no "
-                "ajustado. Filtrar en modelo base."
+                "Patrón consistente con split/spin-off/dividendo especial sin "
+                "ajustar. Filtrar por inconsistencia técnica documentada."
             ),
         },
         {
             "criterio": "Resto",
-            "categoria": "D — Caso dudoso",
+            "categoria": "D — Dudoso (residual)",
             "decision": "filtrar_por_prudencia_caso_dudoso",
             "justificacion": (
-                "Evidencia incompleta. Por prudencia se filtra en modelo "
-                "base; en variante robusta exhaustiva se podría re-evaluar."
+                "Al no poder verificar una causa económica contemporánea ni "
+                "descartar inconsistencia técnica, se aplica un criterio "
+                "prudencial de exclusión, documentando explícitamente la "
+                "incertidumbre. Marcar para revisión manual."
             ),
         },
     ])
+
+
+# ----------------------------------------------------------------------------
+# Análisis Markowitz mensual 2011-Q3 a 2013-Q1
+# ----------------------------------------------------------------------------
+
+def analisis_markowitz_periodo(df_outliers: pd.DataFrame,
+                                retornos: pd.DataFrame) -> pd.DataFrame:
+    """Tabla mensual con retornos LO, benchmark, β, exposición y top pesos.
+
+    Identifica si la anomalía viene de:
+      - retornos extremos (outliers)
+      - concentración de pesos Markowitz
+      - ambas
+    """
+    xl = ROOT / "output/debug/fase2_markowitz.xlsx"
+    xl3 = ROOT / "output/debug/fase3_hedge_ratio.xlsx"
+
+    pesos = pd.read_excel(xl, sheet_name="Pesos_LO", index_col=0)
+    pesos.index = pd.to_datetime(pesos.index)
+    meta = pd.read_excel(xl, sheet_name="Meta_LO", index_col=0)
+    meta.index = pd.to_datetime(meta.index)
+    rlo = pd.read_excel(xl, sheet_name="r_port_LO", index_col=0)
+    rlo.index = pd.to_datetime(rlo.index)
+    rlo_col = rlo.columns[0]
+
+    if xl3.exists():
+        beta = pd.read_excel(xl3, sheet_name="Hedge_LO", index_col=0)
+        beta.index = pd.to_datetime(beta.index)
+    else:
+        beta = pd.DataFrame()
+
+    # Benchmark
+    bench = retornos["^GSPC"] if "^GSPC" in retornos.columns else pd.Series(dtype=float)
+
+    # Outliers por (ticker, mes)
+    outliers_por_mes = {}
+    for _, r in df_outliers.iterrows():
+        ym = r["fecha"].strftime("%Y-%m")
+        outliers_por_mes.setdefault(ym, set()).add(r["ticker"])
+
+    # Periodo 2011-Q3 a 2013-Q1
+    rango = pd.date_range("2011-07-31", "2013-03-31", freq="ME")
+    rows = []
+    weight_cols = [c for c in pesos.columns if c not in
+                   ("fallback", "sum_pesos", "gross_exposure")]
+
+    for t in rango:
+        ym = t.strftime("%Y-%m")
+        # Pesos en t-1 que aplican a r(t)
+        prev = pesos.index[pesos.index < t]
+        if not len(prev):
+            continue
+        t_prev = prev[-1]
+        w_row = pesos.loc[t_prev, weight_cols]
+        w_row = pd.to_numeric(w_row, errors="coerce").fillna(0.0)
+        nonzero = w_row[w_row.abs() > 1e-6].sort_values(ascending=False)
+        n_pos = int((w_row > 1e-6).sum())
+        peso_max = float(w_row.max())
+        top5 = nonzero.head(5)
+        top5_str = "; ".join(f"{tk}={w:.3f}" for tk, w in top5.items())
+
+        # Retornos t
+        r_lo = float(rlo.loc[t, rlo_col]) if t in rlo.index else np.nan
+        r_b = float(bench.loc[t]) if t in bench.index else np.nan
+
+        # Beta (de la serie de hedge)
+        if not beta.empty and t in beta.index:
+            b = float(beta.loc[t, "beta"])
+            short_w = bool(beta.loc[t, "flag_short_window"])
+        else:
+            b = np.nan
+            short_w = None
+
+        # Contribución por activo (peso_t-1 × retorno_t) — TODOS los no-cero
+        rets_t = retornos.loc[t] if t in retornos.index else pd.Series(dtype=float)
+        contribs_all = []
+        for tk, w in nonzero.items():
+            r_tk = float(rets_t.get(tk, np.nan))
+            contrib = w * r_tk if not pd.isna(r_tk) else np.nan
+            contribs_all.append((tk, w, r_tk, contrib))
+        # Texto: top 8 por |contribución|
+        contribs_top = sorted(contribs_all,
+                              key=lambda x: abs(x[3]) if not pd.isna(x[3]) else 0,
+                              reverse=True)[:8]
+        contribs_str = "; ".join(
+            f"{tk}: w={w:.3f}, r={r:+.4f}, c={c:+.4f}"
+            for tk, w, r, c in contribs_top
+        )
+
+        # ¿Alguno tenía outlier? (sobre TODOS los tickers en cartera, no top)
+        outliers_en_top = [tk for tk, _, _, _ in contribs_all
+                           if tk in outliers_por_mes.get(ym, set())]
+        contrib_outliers = sum(
+            c for tk, _, _, c in contribs_all
+            if tk in outliers_por_mes.get(ym, set())
+            and not pd.isna(c)
+        )
+        contrib_no_outliers = sum(
+            c for tk, _, _, c in contribs_all
+            if tk not in outliers_por_mes.get(ym, set())
+            and not pd.isna(c)
+        )
+
+        # Diagnóstico final
+        if outliers_en_top and abs(contrib_outliers) > abs(contrib_no_outliers):
+            diag = (f"DOMINA OUTLIER: {outliers_en_top} aporta "
+                    f"{contrib_outliers:+.4f} de un retorno total "
+                    f"{r_lo:+.4f}.")
+        elif peso_max > 0.30 and not outliers_en_top:
+            diag = (f"DOMINA CONCENTRACIÓN: peso máximo {peso_max:.2f} en "
+                    f"top1 sin outlier; concentración de Markowitz.")
+        elif outliers_en_top and peso_max > 0.20:
+            diag = (f"AMBOS: outlier {outliers_en_top} + concentración "
+                    f"peso_max={peso_max:.2f}.")
+        elif r_lo is not None and abs(r_lo) > 0.10:
+            diag = (f"Retorno extremo {r_lo:+.4f} sin outlier ni alta "
+                    f"concentración: posible coyuntura macro o efecto cartera.")
+        else:
+            diag = "Mes sin anomalías significativas."
+
+        rows.append({
+            "mes": ym,
+            "r_LO": r_lo,
+            "r_benchmark": r_b,
+            "beta_rolling_LO": b,
+            "flag_short_window_LO": short_w,
+            "n_activos_peso_pos": n_pos,
+            "peso_maximo": peso_max,
+            "fallback_markowitz": str(meta.loc[t_prev, "fallback"])
+                if t_prev in meta.index else None,
+            "top5_pesos": top5_str,
+            "contribuciones_top8": contribs_str,
+            "tickers_con_outlier_en_cartera": ", ".join(outliers_en_top),
+            "contrib_outliers": contrib_outliers,
+            "contrib_no_outliers": contrib_no_outliers,
+            "diagnostico_origen_anomalia": diag,
+        })
+    return pd.DataFrame(rows)
 
 
 # ----------------------------------------------------------------------------
@@ -547,38 +903,38 @@ def tabla_decisiones_metodologicas() -> pd.DataFrame:
 
 def main() -> None:
     print(f"[diagnostico] Threshold |r| > {THRESHOLD}")
-
     print("[diagnostico] Cargando inputs...")
     universo_csv = cargar_universo()
     universo_anios = universo_por_anio(universo_csv)
     retornos = cargar_retornos_mensuales()
     precios_m = cargar_precios_mensuales()
-    print(f"  Universo:     {universo_csv['symbol'].nunique()} tickers únicos, "
+    print(f"  Universo: {universo_csv['symbol'].nunique()} tickers, "
           f"{len(universo_anios)} años")
-    print(f"  Retornos:     {retornos.shape}")
+    print(f"  Retornos: {retornos.shape}")
 
     print("[diagnostico] Detectando outliers...")
     outliers = detectar_outliers(retornos, THRESHOLD)
     print(f"  {len(outliers)} outliers en {outliers['ticker'].nunique()} tickers")
 
-    print("[diagnostico] Enriqueciendo metadatos...")
+    print("[diagnostico] Enriqueciendo metadatos + clasificando...")
     enriched = []
-    for i, row in outliers.iterrows():
+    for _, row in outliers.iterrows():
         d = enriquecer_outlier(row.to_dict(), precios_m, universo_csv,
                                universo_anios)
-        cat, dec, just = clasificar(d)
-        d["categoria"] = cat
-        d["decision_metodologica"] = dec
-        d["justificacion"] = just
+        clas = clasificar(d)
+        d.update(clas)
         enriched.append(d)
-    df_outliers = pd.DataFrame(enriched)
-    df_outliers = df_outliers.sort_values(["categoria", "ticker", "fecha"])
+    df_outliers = pd.DataFrame(enriched).sort_values(
+        ["categoria", "ticker", "fecha"])
 
     print("[diagnostico] Generando hojas resumen...")
     df_por_ticker = resumen_por_ticker(df_outliers)
     df_por_mes = resumen_por_mes(df_outliers)
-    df_sept2012 = diagnostico_septiembre_2012(df_outliers)
+    df_2011_2013 = diagnostico_periodo_2011_2013(df_outliers)
     df_decisiones = tabla_decisiones_metodologicas()
+
+    print("[diagnostico] Análisis Markowitz mensual 2011-Q3 a 2013-Q1...")
+    df_markowitz_periodo = analisis_markowitz_periodo(df_outliers, retornos)
 
     cat_a = df_outliers[df_outliers["categoria"] == "A_dato_invalido"]
     cat_b = df_outliers[df_outliers["categoria"] == "B_evento_mal_ajustado"]
@@ -589,34 +945,62 @@ def main() -> None:
     print(f"  B (eventos mal ajustados): {len(cat_b)} outliers / {cat_b['ticker'].nunique()} tickers")
     print(f"  C (movimientos reales):    {len(cat_c)} outliers / {cat_c['ticker'].nunique()} tickers")
     print(f"  D (dudosos):               {len(cat_d)} outliers / {cat_d['ticker'].nunique()} tickers")
+    print(f"  Requieren revisión manual: {df_outliers['requiere_revision_manual'].sum()}")
 
     print("[diagnostico] Escribiendo Excel...")
+
+    # Renombrar columnas para alinear con los nombres finales pedidos
+    rename_final = {
+        "retorno_mensual": "retorno_original",
+        "precio_anterior_mensual": "precio_t_1",
+        "precio_actual_mensual": "precio_t",
+        "precio_posterior_mensual": "precio_t_plus_1",
+        "volumen_mes_diario_sum": "volumen",
+    }
+    df_outliers_export = df_outliers.rename(columns=rename_final)
+
+    # Orden canónico de columnas finales (las pedidas + el resto detrás)
+    columnas_canonicas = [
+        "ticker", "fecha", "retorno_original",
+        "precio_t_1", "precio_t", "precio_t_plus_1",
+        "volumen",
+        "categoria",
+        "causa_directa_outlier",
+        "causa_general_sospecha_serie",
+        "evento_corporativo",
+        "evento_es_anterior_o_contemporaneo",
+        "evento_explica_directamente_outlier",
+        "nivel_confianza_clasificacion",
+        "requiere_revision_manual",
+        "decision_metodologica",
+        "justificacion",
+    ]
+    extras = [c for c in df_outliers_export.columns
+              if c not in columnas_canonicas]
+    df_outliers_export = df_outliers_export[columnas_canonicas + extras]
+
     out_path = ROOT / "output/debug/_outliers_diagnostico.xlsx"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(out_path, engine="openpyxl") as w:
-        df_outliers.to_excel(w, sheet_name="Outliers_Completos", index=False)
+        df_outliers_export.to_excel(w, sheet_name="Outliers_Completos",
+                                     index=False)
         df_por_ticker.to_excel(w, sheet_name="Resumen_por_Ticker", index=False)
         df_por_mes.to_excel(w, sheet_name="Resumen_por_Mes", index=False)
         cat_a.to_excel(w, sheet_name="Cat_A_Datos_Invalidos", index=False)
         cat_b.to_excel(w, sheet_name="Cat_B_Eventos_Mal_Ajust", index=False)
         cat_c.to_excel(w, sheet_name="Cat_C_Movimientos_Reales", index=False)
         cat_d.to_excel(w, sheet_name="Cat_D_Dudosos", index=False)
-        df_sept2012.to_excel(w, sheet_name="Sept_2012_Diagnostico", index=False)
-        df_decisiones.to_excel(w, sheet_name="Decisiones_Metodologicas", index=False)
+        df_2011_2013.to_excel(w, sheet_name="Periodo_2011_2013", index=False)
+        df_markowitz_periodo.to_excel(w, sheet_name="Markowitz_2011_2013_mensual",
+                                      index=False)
+        df_decisiones.to_excel(w, sheet_name="Decisiones_Metodologicas",
+                               index=False)
     print(f"[diagnostico] OK -> {out_path}")
     print()
-    print("=== RESPUESTAS A PREGUNTAS DE TRAZABILIDAD ===")
-    print(f"¿Cuántos outliers había?            {len(df_outliers)}")
-    print(f"¿En qué fechas se concentran?")
-    top_meses = df_por_mes.nlargest(5, 'n_outliers')[['mes','n_outliers']]
-    for _, r in top_meses.iterrows():
-        print(f"   {r['mes']}: {r['n_outliers']} outliers")
-    print(f"¿Qué tickers los causan?            {df_outliers['ticker'].nunique()} tickers")
-    print(f"   top 5: {list(df_por_ticker.head(5)['ticker'])}")
-    print(f"¿Cuántos eran errores de datos?     {len(cat_a)} (Cat A)")
-    print(f"   más {len(cat_b)} eventos mal ajustados (Cat B)")
-    print(f"¿Cuántos eran movimientos reales?   {len(cat_c)} (Cat C)")
-    print(f"¿Dudosos?                            {len(cat_d)} (Cat D)")
+    print("=== DIAGNÓSTICO MARKOWITZ 2011-Q3 a 2013-Q1 ===")
+    print(df_markowitz_periodo[["mes", "r_LO", "r_benchmark", "peso_maximo",
+                                 "n_activos_peso_pos",
+                                 "tickers_con_outlier_en_cartera"]].to_string(index=False))
 
 
 if __name__ == "__main__":

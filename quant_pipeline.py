@@ -583,6 +583,187 @@ def compute_returns(monthly_px: pd.DataFrame) -> pd.DataFrame:
     return monthly_px.pct_change(fill_method=None)
 
 
+# ----------------------------------------------------------------------------
+# Filtro de outliers (Fase 1, post-compute_returns)
+#
+# Lee la columna `decision_metodologica` del Excel de diagnóstico generado
+# por scripts/diagnostico_outliers.py y aplica las decisiones según el modo.
+#
+# Reglas:
+#   - default interno (clave ausente en config.json): "none" — no filtra.
+#   - "none":   no filtra nada; reproduce resultados originales.
+#   - "base":   filtra A + B + D (mantiene Cat C: movimientos reales).
+#   - "robust": filtra A + B + C + D (sensibilidad).
+#
+# Cat C usa la decisión `excluir_solo_en_modelo_robusto`.
+# ----------------------------------------------------------------------------
+
+DECISIONES_BASE = frozenset({
+    "filtrar_como_dato_invalido",
+    "filtrar_por_evento_corporativo_mal_ajustado",
+    "filtrar_por_prudencia_caso_dudoso",
+})
+DECISIONES_ROBUST = DECISIONES_BASE | frozenset({
+    "excluir_solo_en_modelo_robusto",
+})
+
+
+def apply_outlier_filter(monthly_returns: pd.DataFrame,
+                         cfg: Dict[str, Any]
+                         ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Aplica filtro de outliers según `decision_metodologica` del Excel.
+
+    Devuelve:
+      - filtered_returns: copia de monthly_returns con NaN en outliers filtrados.
+      - audit_df: tabla de auditoría del run (ticker, fecha, retorno_original,
+        categoria, decision_metodologica, modo_filtro, accion_aplicada,
+        justificacion).
+
+    NO modifica monthly_returns in-place.
+    """
+    # Default interno seguro: "none" (no filtra) si la clave no existe.
+    mode = str(cfg["data"].get("outlier_filter_mode", "none")).strip().lower()
+    if mode not in ("none", "base", "robust"):
+        raise ValueError(
+            f"outlier_filter_mode inválido: {mode!r}. "
+            f"Valores permitidos: 'none', 'base', 'robust'."
+        )
+
+    # Copia defensiva — nunca mutar el input.
+    filtered_returns = monthly_returns.copy()
+    audit_rows: List[Dict[str, Any]] = []
+
+    if mode == "none":
+        logger.info(
+            "[FASE 1 | filtro] outlier_filter_mode=none → "
+            "sin filtro (resultados originales)."
+        )
+        return filtered_returns, pd.DataFrame(audit_rows)
+
+    diag_path = Path(cfg["data"].get(
+        "outlier_diagnostic_file",
+        "output/debug/_outliers_diagnostico.xlsx",
+    ))
+    if not diag_path.exists():
+        raise RuntimeError(
+            f"outlier_filter_mode={mode!r} requiere {diag_path}, pero no existe. "
+            "Ejecuta primero: python scripts/diagnostico_outliers.py"
+        )
+
+    df_diag = pd.read_excel(diag_path, sheet_name="Outliers_Completos")
+    df_diag["fecha"] = pd.to_datetime(df_diag["fecha"])
+
+    # Sets según modo
+    if mode == "base":
+        decisiones_a_filtrar = DECISIONES_BASE
+    else:  # robust
+        decisiones_a_filtrar = DECISIONES_ROBUST
+
+    a_filtrar = df_diag[df_diag["decision_metodologica"].isin(decisiones_a_filtrar)]
+
+    # ---- Alineación por periodo mensual (no por timestamp exacto) ----
+    # El Excel puede guardar fecha como inicio o fin de mes; el DataFrame de
+    # retornos viene de resample("ME").last() → siempre fin de mes. Para evitar
+    # mismatches, comparamos por (ticker, año-mes).
+    returns_periods = filtered_returns.index.to_period("M")
+    period_to_idx: Dict[pd.Period, pd.Timestamp] = {}
+    for ts, per in zip(filtered_returns.index, returns_periods):
+        period_to_idx[per] = ts
+
+    n_filtrados = 0
+    n_no_match = 0
+    n_por_categoria: Dict[str, int] = {}
+
+    for _, r in a_filtrar.iterrows():
+        ticker = str(r["ticker"])
+        fecha = pd.to_datetime(r["fecha"])
+        per = fecha.to_period("M")
+        cat = str(r.get("categoria", ""))
+        dec = str(r["decision_metodologica"])
+        retorno_original = (r.get("retorno_original")
+                            if "retorno_original" in r.index
+                            else r.get("retorno_mensual"))
+        justificacion = str(r.get("justificacion", ""))
+
+        # ¿El ticker existe? ¿El periodo está en el índice?
+        target_ts = period_to_idx.get(per)
+        if (target_ts is None or
+                ticker not in filtered_returns.columns):
+            n_no_match += 1
+            logger.warning(
+                f"[FASE 1 | filtro | warning] Outlier no encontrado en "
+                f"monthly_returns: {ticker} {per} decisión={dec}"
+            )
+            audit_rows.append({
+                "ticker": ticker,
+                "fecha": fecha,
+                "retorno_original": retorno_original,
+                "categoria": cat,
+                "decision_metodologica": dec,
+                "modo_filtro": mode,
+                "accion_aplicada": "no_encontrado_en_retornos",
+                "justificacion": justificacion,
+            })
+            continue
+
+        old_value = filtered_returns.loc[target_ts, ticker]
+        filtered_returns.loc[target_ts, ticker] = np.nan
+        n_filtrados += 1
+        n_por_categoria[cat] = n_por_categoria.get(cat, 0) + 1
+
+        # Mensaje contextualizado: si Cat C en robust, aclarar que NO es error
+        if cat == "C_movimiento_real" and mode == "robust":
+            extra = " [análisis de sensibilidad: NO es error de datos]"
+        else:
+            extra = ""
+
+        logger.info(
+            f"[FASE 1 | filtro] {ticker} {target_ts.strftime('%Y-%m')}: "
+            f"r={float(old_value):+.4f} → NaN "
+            f"(cat={cat}, dec={dec}){extra}"
+        )
+        audit_rows.append({
+            "ticker": ticker,
+            "fecha": target_ts,
+            "retorno_original": float(old_value)
+                if pd.notna(old_value) else None,
+            "categoria": cat,
+            "decision_metodologica": dec,
+            "modo_filtro": mode,
+            "accion_aplicada": "retorno_a_NaN",
+            "justificacion": justificacion,
+        })
+
+    # ---- Resumen runtime ----
+    n_cat_c_total = (df_diag["decision_metodologica"]
+                     == "excluir_solo_en_modelo_robusto").sum()
+    if mode == "base":
+        n_cat_c_preservados = int(n_cat_c_total)
+        n_cat_c_excluidos = 0
+    else:  # robust
+        n_cat_c_preservados = 0
+        n_cat_c_excluidos = int(n_por_categoria.get("C_movimiento_real", 0))
+
+    logger.info(f"[FASE 1 | filtro] modo={mode}")
+    logger.info(f"[FASE 1 | filtro] total filtrados: {n_filtrados}")
+    for cat, n in sorted(n_por_categoria.items()):
+        logger.info(f"[FASE 1 | filtro]   {cat}: {n}")
+    logger.info(
+        f"[FASE 1 | filtro] Cat C preservados (modo base): {n_cat_c_preservados}"
+    )
+    logger.info(
+        f"[FASE 1 | filtro] Cat C excluidos (modo robust): {n_cat_c_excluidos}"
+    )
+    if n_no_match:
+        logger.warning(
+            f"[FASE 1 | filtro] {n_no_match} fila(s) del diagnóstico no "
+            f"matchearon con monthly_returns (ver warnings arriba)."
+        )
+
+    audit_df = pd.DataFrame(audit_rows)
+    return filtered_returns, audit_df
+
+
 def check_completeness(returns: pd.DataFrame, benchmark: str,
                        start: str, end: str) -> None:
     """Verifica que el benchmark cubre [start, end]; loggea meses faltantes."""
@@ -1016,6 +1197,83 @@ def run_rolling_markowitz(returns_monthly: pd.DataFrame,
     return weights_df, meta_df, r_port
 
 
+def build_equiweights_portfolio(returns_monthly: pd.DataFrame,
+                                 univ_map: Dict[int, List[str]],
+                                 cfg: Dict[str, Any]
+                                 ) -> Tuple[pd.DataFrame, pd.Series]:
+    """Construye una cartera equiweighted (1/n) paralela como benchmark
+    de comparación contra Markowitz.
+
+    Cada mes t:
+      - universo elegible = snapshot del año natural de t (point-in-time)
+        ∩ tickers con serie completa en [t-lookback, t] (sin NaN).
+      - peso w_i = 1/n_eligible para cada activo elegible.
+      - r_port(t+1) = sum_i w_i(t) × r_i(t+1)  [NO-FL: shift(1)]
+
+    Devuelve:
+      - weights_df: pesos por mes (filas=fechas, columnas=tickers).
+      - r_ew: retorno realizado mensual.
+    """
+    pcfg = cfg["portfolio"]
+    lookback = int(pcfg["lookback_months"])
+    rebal_freq = str(pcfg["rebalance_freq"])
+
+    returns_monthly = returns_monthly.sort_index()
+    dates = returns_monthly.index
+    rebal_dates = pd.date_range(dates.min(), dates.max(), freq=rebal_freq)
+
+    all_symbols = sorted({s for syms in univ_map.values() for s in syms}
+                          & set(returns_monthly.columns))
+    sub_returns = returns_monthly[all_symbols]
+    arr = sub_returns.values
+    nan_mask = np.isnan(arr)
+    date_index = sub_returns.index
+    col_syms = list(sub_returns.columns)
+    col_to_idx = {s: i for i, s in enumerate(col_syms)}
+
+    weight_rows: List[np.ndarray] = []
+    weight_dates: List[pd.Timestamp] = []
+    for t in rebal_dates:
+        ts = pd.Timestamp(t)
+        year_syms = get_universe_for_date(univ_map, ts)
+        end_idx = date_index.searchsorted(ts, side="right")
+        start_idx = date_index.searchsorted(
+            ts - pd.DateOffset(months=lookback), side="left")
+        if end_idx - start_idx < lookback:
+            continue
+        year_col_idx = np.fromiter(
+            (col_to_idx[s] for s in year_syms if s in col_to_idx),
+            dtype=np.int64,
+        )
+        if year_col_idx.size < 2:
+            continue
+        elig_within = ~nan_mask[start_idx:end_idx, year_col_idx].any(axis=0)
+        elig_global = year_col_idx[elig_within]
+        if elig_global.size < 2:
+            continue
+        n_assets = elig_global.size
+        row = np.zeros(len(all_symbols), dtype=float)
+        row[elig_global] = 1.0 / n_assets
+        weight_rows.append(row)
+        weight_dates.append(ts)
+
+    if not weight_rows:
+        raise RuntimeError(
+            "build_equiweights_portfolio: 0 rebalanceos exitosos.")
+    weights_df = pd.DataFrame(np.vstack(weight_rows),
+                              index=pd.DatetimeIndex(weight_dates),
+                              columns=all_symbols)
+    aligned_returns = returns_monthly.reindex(columns=all_symbols).fillna(0.0)
+    w_shift = weights_df.shift(1)
+    common_idx = w_shift.index.intersection(aligned_returns.index)
+    r_ew = (w_shift.loc[common_idx] * aligned_returns.loc[common_idx]).sum(axis=1)
+    r_ew = r_ew.dropna()
+    r_ew.name = "r_EW"
+    logger.info(f"[FASE 2 | EW] cartera equiweights: {len(weights_df)} meses, "
+                f"n_assets medio = {(weights_df > 0).sum(axis=1).mean():.0f}")
+    return weights_df, r_ew
+
+
 def load_markowitz_from_cache(cfg: Dict[str, Any]
                               ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series,
                                          pd.DataFrame, pd.DataFrame, pd.Series]:
@@ -1079,6 +1337,7 @@ def compute_rolling_hedge_ratio(r_port: pd.Series, r_bench: pd.Series,
     out_idx = []
     out_beta = []
     out_flag = []
+    out_n = []
     for i, t in enumerate(df.index):
         sub = df.iloc[max(0, i - window + 1): i + 1]
         n = len(sub)
@@ -1094,8 +1353,11 @@ def compute_rolling_hedge_ratio(r_port: pd.Series, r_bench: pd.Series,
         out_idx.append(t)
         out_beta.append(beta)
         out_flag.append(flag)
-    return pd.DataFrame({"beta": out_beta, "flag_short_window": out_flag},
-                        index=pd.DatetimeIndex(out_idx))
+        out_n.append(n)
+    return pd.DataFrame(
+        {"beta": out_beta, "flag_short_window": out_flag, "n_obs": out_n},
+        index=pd.DatetimeIndex(out_idx),
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -1248,15 +1510,33 @@ def _apply_strategy(strategy: str,
                     initial_wealth: float) -> pd.DataFrame:
     """Aplica una estrategia (PP, CC, Collar) con sizing por |β| y signo.
 
-    Si cfg["options"]["skip_when_short_window"]=true, los meses con
-    flag_short_window=True se tratan como sin_cobertura (motivo=
-    "short_window") para evitar usar β estimadas con muestra
-    incompleta (<36 obs) cuyo error estándar produce sizing inestable.
+    Comportamiento durante el warm-up de β rolling (flag_short_window=True),
+    controlado por cfg["options"]["coverage_in_short_window"]:
+      - "skip"   : no se cubre durante el warm-up (motivo='short_window').
+      - "scaled" : sizing escalado linealmente con n_obs disponibles —
+                   factor = (n_obs - min_window) / (window - min_window) ∈ [0,1].
+                   Suaviza la transición y permite estudiar todas las
+                   estrategias desde el primer mes con β disponible.
+      - "full"   : sizing pleno desde el primer mes con β.
+    Compatibilidad: si la clave anterior `skip_when_short_window=true` está
+    presente y `coverage_in_short_window` no, se mapea a "skip".
     """
     ocfg = cfg["options"]
     mult = float(ocfg["contract_multiplier"])
     tc = float(ocfg["transaction_cost_bps"]) / 10_000.0
-    skip_short = bool(ocfg.get("skip_when_short_window", False))
+    legacy_skip = bool(ocfg.get("skip_when_short_window", False))
+    cov_mode = str(ocfg.get(
+        "coverage_in_short_window",
+        "skip" if legacy_skip else "full"
+    )).strip().lower()
+    if cov_mode not in ("skip", "scaled", "full"):
+        raise ValueError(
+            f"coverage_in_short_window inválido: {cov_mode!r}. "
+            "Valores: skip|scaled|full."
+        )
+    win_full = int(ocfg.get("beta_window_full", 36))
+    win_min = int(ocfg.get("beta_window_min", 12))
+    win_span = max(1, win_full - win_min)  # evita div/0
 
     common_idx = (r_port.index
                   .intersection(df_bsm.index)
@@ -1273,6 +1553,11 @@ def _apply_strategy(strategy: str,
         flag_shifted = df_beta["flag_short_window"].shift(1)
     else:
         flag_shifted = pd.Series(False, index=common_idx)
+    # n_obs usadas en el cálculo de β (si está disponible en df_beta).
+    if "n_obs" in df_beta.columns:
+        nobs_shifted = df_beta["n_obs"].shift(1)
+    else:
+        nobs_shifted = pd.Series(np.nan, index=common_idx)
 
     rows = []
     wealth = float(initial_wealth)
@@ -1294,13 +1579,21 @@ def _apply_strategy(strategy: str,
         beta = float(beta_shifted.loc[t]) if pd.notna(beta_shifted.loc[t]) else np.nan
         is_short_window = bool(flag_shifted.loc[t]) if pd.notna(
             flag_shifted.loc[t]) else False
+        n_obs_beta = (int(nobs_shifted.loc[t])
+                      if pd.notna(nobs_shifted.loc[t]) else None)
 
         direccion = _resolve_direction(beta)
-        # Toggle: si skip_when_short_window=true y la β del mes t-1
-        # se estimó con muestra incompleta (<36 obs), forzamos
-        # sin_cobertura para evitar sizing inestable durante warm-up.
-        if skip_short and is_short_window and direccion != "sin_cobertura":
+        # Modo cov_mode == "skip": el warm-up se trata como sin_cobertura.
+        if cov_mode == "skip" and is_short_window and direccion != "sin_cobertura":
             direccion = "sin_cobertura"
+
+        # Factor de escalado del sizing en short_window.
+        # full: factor=1 siempre. scaled: factor proporcional a n_obs. skip:
+        # ya forzamos sin_cobertura arriba.
+        if cov_mode == "scaled" and is_short_window and n_obs_beta is not None:
+            sw_factor = max(0.0, min(1.0, (n_obs_beta - win_min) / win_span))
+        else:
+            sw_factor = 1.0
 
         prima_pagada = 0.0
         prima_cobrada = 0.0
@@ -1313,7 +1606,7 @@ def _apply_strategy(strategy: str,
         n = 0
 
         if not np.isfinite(beta) or direccion == "sin_cobertura":
-            if skip_short and is_short_window:
+            if cov_mode == "skip" and is_short_window:
                 motivo = "short_window"
             elif np.isfinite(beta) and beta == 0:
                 motivo = "beta_cero"
@@ -1323,9 +1616,9 @@ def _apply_strategy(strategy: str,
                 motivo = "beta_no_disponible"
             r_strat = r_p
         else:
-            # Sizing común
+            # Sizing común con factor de escalado (1.0 si no aplica).
             if S0 > 0 and np.isfinite(beta):
-                n = int(math.floor(abs(beta) * wealth / (S0 * mult)))
+                n = int(math.floor(sw_factor * abs(beta) * wealth / (S0 * mult)))
             else:
                 n = 0
 
@@ -1509,10 +1802,15 @@ def compute_metrics(returns_dict: Dict[str, pd.Series],
     fechas >= cutoff_date antes de calcular (periodo de evaluación
     estable, sin warm-up).
     """
-    series_order = [
-        "Benchmark", "LO", "LS",
-        "LO_PP", "LS_PP", "LO_CC", "LS_CC", "LO_Col", "LS_Col",
+    # Orden canónico; se filtra a las series realmente presentes en
+    # returns_dict (permite desactivar LS o EW vía config).
+    series_order_full = [
+        "Benchmark", "LO", "LS", "EW",
+        "LO_PP", "LS_PP", "EW_PP",
+        "LO_CC", "LS_CC", "EW_CC",
+        "LO_Col", "LS_Col", "EW_Col",
     ]
+    series_order = [s for s in series_order_full if s in returns_dict]
     metrics_order = [
         "Retorno_Total", "CAGR", "Vol_Anual", "Sharpe_FRED",
         "MaxDD", "Calmar", "TE_mean", "TE_std",
@@ -1520,7 +1818,8 @@ def compute_metrics(returns_dict: Dict[str, pd.Series],
         "Coste_Total_Primas_USD", "Drag_Total_Pct",
     ]
     bench = returns_dict["Benchmark"]
-    if cutoff_date is not None:
+    if (cutoff_date is not None and not bench.empty
+            and isinstance(bench.index, pd.DatetimeIndex)):
         bench = bench[bench.index >= cutoff_date]
     out = {m: {} for m in metrics_order}
 
@@ -1528,7 +1827,8 @@ def compute_metrics(returns_dict: Dict[str, pd.Series],
 
     for s in series_order:
         r = returns_dict.get(s, pd.Series(dtype=float)).dropna()
-        if cutoff_date is not None:
+        if (cutoff_date is not None and not r.empty
+                and isinstance(r.index, pd.DatetimeIndex)):
             r = r[r.index >= cutoff_date]
         if r.empty:
             for m in metrics_order:
@@ -1588,17 +1888,26 @@ def compute_metrics(returns_dict: Dict[str, pd.Series],
 
         if s == "Benchmark":
             out["Hedge_Ratio_medio"][s] = 1.0
-        elif s in ("LO", "LS"):
+        elif s in ("LO", "LS", "EW"):
             out["Hedge_Ratio_medio"][s] = _beta_filtered(hedge_ratio_dict.get(s))
         else:
-            base = "LO" if s.startswith("LO") else "LS"
-            out["Hedge_Ratio_medio"][s] = _beta_filtered(hedge_ratio_dict.get(base))
+            # Series con opciones: detectar prefijo (LO_/LS_/EW_)
+            if s.startswith("LO"):
+                base = "LO"
+            elif s.startswith("LS"):
+                base = "LS"
+            elif s.startswith("EW"):
+                base = "EW"
+            else:
+                base = None
+            out["Hedge_Ratio_medio"][s] = (_beta_filtered(hedge_ratio_dict.get(base))
+                                            if base else np.nan)
 
         # Métricas específicas de opciones
         strat_key_map = {
-            "LO_PP": "PP_long_only", "LS_PP": "PP_long_short",
-            "LO_CC": "CC_long_only", "LS_CC": "CC_long_short",
-            "LO_Col": "Collar_long_only", "LS_Col": "Collar_long_short",
+            "LO_PP": "PP_long_only", "LS_PP": "PP_long_short", "EW_PP": "PP_equiweights",
+            "LO_CC": "CC_long_only", "LS_CC": "CC_long_short", "EW_CC": "CC_equiweights",
+            "LO_Col": "Collar_long_only", "LS_Col": "Collar_long_short", "EW_Col": "Collar_equiweights",
         }
         if s in strat_key_map:
             df = strategy_dfs.get(strat_key_map[s])
@@ -1716,19 +2025,28 @@ def write_excel(all_data: Dict[str, Any], cfg: Dict[str, Any]) -> None:
         all_data["retornos_mensuales"].to_excel(writer,
                                                 sheet_name="Retornos_Mensuales")
 
-        # Pesos LO / LS
+        # Pesos LO
         w_lo = all_data["weights_long_only"].copy()
         w_lo["sum_pesos"] = w_lo.sum(axis=1)
         w_lo["fallback"] = all_data["meta_long_only"]["fallback"].reindex(w_lo.index)
         w_lo.to_excel(writer, sheet_name="Pesos_LongOnly")
 
-        w_ls = all_data["weights_long_short"].copy()
-        w_ls["sum_pesos"] = w_ls.sum(axis=1)
-        w_ls["gross_exposure"] = (
-            all_data["weights_long_short"].abs().sum(axis=1)
-        )
-        w_ls["fallback"] = all_data["meta_long_short"]["fallback"].reindex(w_ls.index)
-        w_ls.to_excel(writer, sheet_name="Pesos_LongShort")
+        # Pesos LS (solo si hay datos)
+        w_ls_raw = all_data.get("weights_long_short")
+        if w_ls_raw is not None and not w_ls_raw.empty:
+            w_ls = w_ls_raw.copy()
+            w_ls["sum_pesos"] = w_ls.sum(axis=1)
+            w_ls["gross_exposure"] = w_ls_raw.abs().sum(axis=1)
+            w_ls["fallback"] = all_data["meta_long_short"]["fallback"].reindex(
+                w_ls.index)
+            w_ls.to_excel(writer, sheet_name="Pesos_LongShort")
+
+        # Pesos EW (solo si hay datos)
+        w_ew_raw = all_data.get("weights_ew")
+        if w_ew_raw is not None and not w_ew_raw.empty:
+            w_ew = w_ew_raw.copy()
+            w_ew["sum_pesos"] = w_ew.sum(axis=1)
+            w_ew.to_excel(writer, sheet_name="Pesos_Equiweights")
 
         # Retornos cartera
         all_data["portfolio_returns"].to_excel(writer,
@@ -1744,10 +2062,13 @@ def write_excel(all_data: Dict[str, Any], cfg: Dict[str, Any]) -> None:
         sheet_map = {
             "PP_long_only": "PP_LongOnly",
             "PP_long_short": "PP_LongShort",
+            "PP_equiweights": "PP_Equiweights",
             "CC_long_only": "CC_LongOnly",
             "CC_long_short": "CC_LongShort",
+            "CC_equiweights": "CC_Equiweights",
             "Collar_long_only": "Collar_LongOnly",
             "Collar_long_short": "Collar_LongShort",
+            "Collar_equiweights": "Collar_Equiweights",
         }
         for key, sheet in sheet_map.items():
             df = all_data["strategy_dfs"].get(key)
@@ -1790,13 +2111,18 @@ def write_excel(all_data: Dict[str, Any], cfg: Dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------
 
 
-def _parse_cli_args(argv: List[str]) -> Dict[str, bool]:
+def _parse_cli_args(argv: List[str]) -> Dict[str, Any]:
     """Parser CLI minimalista. Flags soportados:
-       --skip-downloads : usa solo caché (parquet) en Fase 0, sin red.
-       --skip-markowitz : reusa pesos+retornos de fase2_markowitz.xlsx
-                          (omite la optimización rolling de Fase 2).
+       --skip-downloads      : usa solo caché (parquet) en Fase 0, sin red.
+       --skip-markowitz      : reusa pesos+retornos de fase2_markowitz.xlsx.
+       --skip-all            : combina los dos anteriores.
+       --filter-mode=<m>     : sobreescribe outlier_filter_mode (none|base|robust).
     """
-    flags = {"skip_downloads": False, "skip_markowitz": False}
+    flags: Dict[str, Any] = {
+        "skip_downloads": False,
+        "skip_markowitz": False,
+        "filter_mode_override": None,
+    }
     for a in argv[1:]:
         if a in ("--skip-downloads", "--skipF0"):
             flags["skip_downloads"] = True
@@ -1805,14 +2131,26 @@ def _parse_cli_args(argv: List[str]) -> Dict[str, bool]:
         elif a == "--skip-all":
             flags["skip_downloads"] = True
             flags["skip_markowitz"] = True
+        elif a.startswith("--filter-mode="):
+            val = a.split("=", 1)[1].strip().lower()
+            if val not in ("none", "base", "robust"):
+                print(f"[ERROR] --filter-mode inválido: {val!r}. "
+                      "Valores: none|base|robust.", file=sys.stderr)
+                sys.exit(1)
+            flags["filter_mode_override"] = val
         elif a in ("-h", "--help"):
             print(
                 "Uso: python quant_pipeline.py [opciones]\n"
-                "  --skip-downloads   Usa solo caché en Fase 0 (sin yfinance/FRED).\n"
-                "  --skip-markowitz   Reusa pesos+retornos cacheados en\n"
-                "                     output/debug/fase2_markowitz.xlsx\n"
-                "                     (omite la optimización rolling de Fase 2).\n"
-                "  --skip-all         Combina --skip-downloads y --skip-markowitz.\n"
+                "  --skip-downloads        Usa solo caché en Fase 0 (sin yfinance/FRED).\n"
+                "  --skip-markowitz        Reusa pesos+retornos cacheados en\n"
+                "                          output/debug/fase2_markowitz.xlsx\n"
+                "                          (omite la optimización rolling de Fase 2).\n"
+                "  --skip-all              Combina --skip-downloads y --skip-markowitz.\n"
+                "  --filter-mode=<m>       Sobreescribe data.outlier_filter_mode.\n"
+                "                          m ∈ {none, base, robust}.\n"
+                "                          'none'   = no filtra outliers.\n"
+                "                          'base'   = filtra A+B+D, mantiene Cat C.\n"
+                "                          'robust' = filtra A+B+C+D (sensibilidad).\n"
             )
             sys.exit(0)
         else:
@@ -1835,6 +2173,11 @@ def main() -> None:
     if flags["skip_markowitz"]:
         logger.info("[CLI] --skip-markowitz activo: Fase 2 leerá pesos y "
                     "retornos de output/debug/fase2_markowitz.xlsx.")
+    # Aplicar override de filter-mode si está en CLI (afecta a Fase 1)
+    if flags.get("filter_mode_override") is not None:
+        cfg["data"]["outlier_filter_mode"] = flags["filter_mode_override"]
+        logger.info(f"[CLI] --filter-mode={flags['filter_mode_override']} "
+                    "activo: sobrescribe data.outlier_filter_mode de config.")
 
     # ---------------- FASE 0 ----------------
     t0 = log_phase_start("0", "carga datos")
@@ -1864,7 +2207,13 @@ def main() -> None:
     t1 = log_phase_start("1", "mensualización")
     monthly_px = resample_monthly(prices_dict)
     monthly_px = monthly_px.sort_index()
-    monthly_returns = compute_returns(monthly_px)
+    monthly_returns_raw = compute_returns(monthly_px)
+
+    # Filtro de outliers (post compute_returns, antes de cualquier consumidor).
+    # Devuelve copia con NaN aplicados + tabla de auditoría runtime.
+    monthly_returns, outliers_audit = apply_outlier_filter(
+        monthly_returns_raw, cfg)
+
     bench_px_monthly = monthly_px[bench_sym]
     bench_returns_monthly = monthly_returns[bench_sym].dropna()
     rf_monthly_aligned = rf_df["rf_cont_monthly"].reindex(monthly_returns.index)
@@ -1876,19 +2225,96 @@ def main() -> None:
     q_df = load_dividend_yield(cfg, bench_px_monthly)
     log_phase_end("1", "mensualización", t1)
 
-    dump_phase_excel(cfg, "fase1_retornos_mensuales.xlsx", {
+    fase1_sheets = {
         "Precios_Mensuales": monthly_px,
         "Retornos_Mensuales": monthly_returns_with_meta,
+        "Retornos_Mensuales_Originales": monthly_returns_raw,
         "Dividend_Yield": q_df.to_frame(name="q") if isinstance(q_df, pd.Series)
                           else q_df,
-    })
+    }
+    if outliers_audit is not None and not outliers_audit.empty:
+        fase1_sheets["Outliers_Filtrados"] = outliers_audit
+    dump_phase_excel(cfg, "fase1_retornos_mensuales.xlsx", fase1_sheets)
 
     # ---------------- FASE 2 ----------------
     asset_returns = monthly_returns.drop(columns=[bench_sym], errors="ignore")
+    enable_ls = bool(cfg["portfolio"].get("enable_long_short", True))
+    enable_ew = bool(cfg["portfolio"].get("enable_equiweights", True))
+    weights_ew = pd.DataFrame()
+    r_ew = pd.Series(dtype=float)
+    weights_ls = pd.DataFrame()
+    meta_ls = pd.DataFrame()
+    r_ls = pd.Series(dtype=float)
+    if not enable_ls:
+        logger.info("[FASE 2] portfolio.enable_long_short=false → "
+                    "Long-Short DESACTIVADO en este run.")
     if flags["skip_markowitz"]:
         t2 = log_phase_start("2", "Markowitz (caché Excel)")
-        (weights_lo, meta_lo, r_lo,
-         weights_ls, meta_ls, r_ls) = load_markowitz_from_cache(cfg)
+        if enable_ls:
+            (weights_lo, meta_lo, r_lo,
+             weights_ls, meta_ls, r_ls) = load_markowitz_from_cache(cfg)
+        else:
+            # Cargar solo LO desde el cache
+            xl_cache = _debug_dir(cfg) / "fase2_markowitz.xlsx"
+            if not xl_cache.exists():
+                raise RuntimeError(
+                    f"--skip-markowitz: no existe {xl_cache}. "
+                    "Ejecuta una vez sin la flag para generar el caché."
+                )
+            weights_lo = pd.read_excel(xl_cache, sheet_name="Pesos_LO",
+                                        index_col=0)
+            weights_lo.index = pd.to_datetime(weights_lo.index)
+            meta_lo = pd.read_excel(xl_cache, sheet_name="Meta_LO",
+                                     index_col=0)
+            meta_lo.index = pd.to_datetime(meta_lo.index)
+            rlo_df = pd.read_excel(xl_cache, sheet_name="r_port_LO",
+                                    index_col=0)
+            rlo_df.index = pd.to_datetime(rlo_df.index)
+            r_lo = rlo_df.iloc[:, 0]
+            r_lo.name = "r_LO"
+            logger.info(f"[FASE 2] caché LO cargada: {len(weights_lo)} meses.")
+        # EW: cargar del cache si existe; si no, computar al vuelo
+        # (es rápido, ~segundos, evita regenerar Markowitz completo).
+        xl_cache = _debug_dir(cfg) / "fase2_markowitz.xlsx"
+        ew_loaded = False
+        try:
+            weights_ew = pd.read_excel(xl_cache, sheet_name="Pesos_EW",
+                                        index_col=0)
+            weights_ew.index = pd.to_datetime(weights_ew.index)
+            r_ew_df = pd.read_excel(xl_cache, sheet_name="r_port_EW",
+                                     index_col=0)
+            r_ew_df.index = pd.to_datetime(r_ew_df.index)
+            r_ew = r_ew_df.iloc[:, 0]
+            r_ew.name = "r_EW"
+            logger.info(f"[FASE 2] EW cargada de cache: {len(weights_ew)} meses.")
+            ew_loaded = True
+        except Exception:
+            logger.info(
+                "[FASE 2] EW no en cache → computando al vuelo "
+                "(no requiere re-Markowitz)."
+            )
+        if not ew_loaded:
+            weights_ew, r_ew = build_equiweights_portfolio(
+                asset_returns, univ_map, cfg)
+            # Anexar al cache existente para futuros runs (no reescribe LO/LS)
+            try:
+                from openpyxl import load_workbook
+                book = load_workbook(xl_cache)
+                # Si ya existían (parciales), eliminarlas
+                for sname in ("Pesos_EW", "r_port_EW"):
+                    if sname in book.sheetnames:
+                        del book[sname]
+                book.save(xl_cache)
+                with pd.ExcelWriter(xl_cache, engine="openpyxl",
+                                    mode="a", if_sheet_exists="replace") as w:
+                    weights_ew.to_excel(w, sheet_name="Pesos_EW")
+                    r_ew.to_frame(name="r_EW").to_excel(w, sheet_name="r_port_EW")
+                logger.info(
+                    f"[FASE 2] EW anexada a {xl_cache.name} "
+                    "(disponible en futuros --skip-markowitz)."
+                )
+            except Exception as exc:
+                logger.warning(f"[FASE 2] no se pudo anexar EW al cache: {exc}")
         log_phase_end("2", "Markowitz (caché Excel)", t2)
     else:
         t2 = log_phase_start("2", "Markowitz rolling")
@@ -1896,38 +2322,60 @@ def main() -> None:
             asset_returns, bench_returns_monthly, univ_map, cfg,
             mode="long_only"
         )
-        weights_ls, meta_ls, r_ls = run_rolling_markowitz(
-            asset_returns, bench_returns_monthly, univ_map, cfg,
-            mode="long_short"
-        )
+        if enable_ls:
+            weights_ls, meta_ls, r_ls = run_rolling_markowitz(
+                asset_returns, bench_returns_monthly, univ_map, cfg,
+                mode="long_short"
+            )
+        if enable_ew:
+            weights_ew, r_ew = build_equiweights_portfolio(
+                asset_returns, univ_map, cfg)
         log_phase_end("2", "Markowitz rolling", t2)
 
-        dump_phase_excel(cfg, "fase2_markowitz.xlsx", {
+        sheets_f2: Dict[str, pd.DataFrame] = {
             "Pesos_LO": weights_lo,
             "Meta_LO": meta_lo,
             "r_port_LO": r_lo.to_frame(name="r_LO"),
-            "Pesos_LS": weights_ls,
-            "Meta_LS": meta_ls,
-            "r_port_LS": r_ls.to_frame(name="r_LS"),
-        })
+        }
+        if enable_ls and not weights_ls.empty:
+            sheets_f2["Pesos_LS"] = weights_ls
+            sheets_f2["Meta_LS"] = meta_ls
+            sheets_f2["r_port_LS"] = r_ls.to_frame(name="r_LS")
+        if enable_ew and not weights_ew.empty:
+            sheets_f2["Pesos_EW"] = weights_ew
+            sheets_f2["r_port_EW"] = r_ew.to_frame(name="r_EW")
+        dump_phase_excel(cfg, "fase2_markowitz.xlsx", sheets_f2)
 
     # ---------------- FASE 3 ----------------
     t3 = log_phase_start("3", "rolling hedge ratio")
     hedge_lo = compute_rolling_hedge_ratio(r_lo, bench_returns_monthly, window=36)
-    hedge_ls = compute_rolling_hedge_ratio(r_ls, bench_returns_monthly, window=36)
-    hedge_combined = pd.DataFrame({
+    hedge_ls = pd.DataFrame()
+    hedge_ew = pd.DataFrame()
+    if enable_ls and not r_ls.empty:
+        hedge_ls = compute_rolling_hedge_ratio(r_ls, bench_returns_monthly,
+                                                window=36)
+    if enable_ew and not r_ew.empty:
+        hedge_ew = compute_rolling_hedge_ratio(r_ew, bench_returns_monthly,
+                                                window=36)
+    hedge_combined_cols = {
         "beta_LO": hedge_lo["beta"],
-        "beta_LS": hedge_ls["beta"],
         "flag_short_window_LO": hedge_lo["flag_short_window"],
-        "flag_short_window_LS": hedge_ls["flag_short_window"],
-    })
+    }
+    if enable_ls and not hedge_ls.empty:
+        hedge_combined_cols["beta_LS"] = hedge_ls["beta"]
+        hedge_combined_cols["flag_short_window_LS"] = hedge_ls["flag_short_window"]
+    if enable_ew and not hedge_ew.empty:
+        hedge_combined_cols["beta_EW"] = hedge_ew["beta"]
+        hedge_combined_cols["flag_short_window_EW"] = hedge_ew["flag_short_window"]
+    hedge_combined = pd.DataFrame(hedge_combined_cols)
     log_phase_end("3", "rolling hedge ratio", t3)
 
-    dump_phase_excel(cfg, "fase3_hedge_ratio.xlsx", {
-        "Hedge_Combined": hedge_combined,
-        "Hedge_LO": hedge_lo,
-        "Hedge_LS": hedge_ls,
-    })
+    sheets_f3 = {"Hedge_Combined": hedge_combined, "Hedge_LO": hedge_lo}
+    if enable_ls and not hedge_ls.empty:
+        sheets_f3["Hedge_LS"] = hedge_ls
+    if enable_ew and not hedge_ew.empty:
+        sheets_f3["Hedge_EW"] = hedge_ew
+    dump_phase_excel(cfg, "fase3_hedge_ratio.xlsx", sheets_f3)
 
     # ---------------- FASE 4 ----------------
     t4 = log_phase_start("4", "BSM pricing")
@@ -1939,20 +2387,26 @@ def main() -> None:
     # ---------------- FASE 5 ----------------
     t5 = log_phase_start("5", "estrategias de opciones")
     strategy_dfs: Dict[str, pd.DataFrame] = {}
+    fase5_modos: List[Tuple[str, pd.Series, pd.DataFrame]] = [
+        ("long_only", r_lo, hedge_lo),
+    ]
+    if enable_ls and not r_ls.empty and not hedge_ls.empty:
+        fase5_modos.append(("long_short", r_ls, hedge_ls))
+    if enable_ew and not r_ew.empty and not hedge_ew.empty:
+        fase5_modos.append(("equiweights", r_ew, hedge_ew))
     for strat in ("PP", "CC", "Collar"):
-        for mode_name, r_port, beta_df in (
-            ("long_only", r_lo, hedge_lo),
-            ("long_short", r_ls, hedge_ls),
-        ):
+        for mode_name, r_port, beta_df in fase5_modos:
             key = f"{strat}_{mode_name}"
             logger.info(f"[FASE 5 | {key}] Iniciando...")
             df = _apply_strategy(strat, r_port, df_bsm, beta_df,
                                  bench_px_monthly, cfg, INITIAL_CAPITAL)
             strategy_dfs[key] = df
-    hedge_costs = compute_hedge_costs_annual(
-        strategy_dfs,
-        {"long_only": r_lo, "long_short": r_ls},
-    )
+    r_base_dict = {"long_only": r_lo}
+    if enable_ls and not r_ls.empty:
+        r_base_dict["long_short"] = r_ls
+    if enable_ew and not r_ew.empty:
+        r_base_dict["equiweights"] = r_ew
+    hedge_costs = compute_hedge_costs_annual(strategy_dfs, r_base_dict)
     log_phase_end("5", "estrategias de opciones", t5)
 
     dump_phase_excel(cfg, "fase5_estrategias.xlsx", {
@@ -1962,18 +2416,73 @@ def main() -> None:
 
     # ---------------- FASE 6 ----------------
     t6 = log_phase_start("6", "métricas")
-    returns_dict = {
+    returns_dict: Dict[str, pd.Series] = {
         "Benchmark": bench_returns_monthly,
         "LO": r_lo,
-        "LS": r_ls,
-        "LO_PP": strategy_dfs["PP_long_only"]["r_estrategia"],
-        "LS_PP": strategy_dfs["PP_long_short"]["r_estrategia"],
-        "LO_CC": strategy_dfs["CC_long_only"]["r_estrategia"],
-        "LS_CC": strategy_dfs["CC_long_short"]["r_estrategia"],
-        "LO_Col": strategy_dfs["Collar_long_only"]["r_estrategia"],
-        "LS_Col": strategy_dfs["Collar_long_short"]["r_estrategia"],
     }
-    hedge_ratio_dict = {"LO": hedge_lo, "LS": hedge_ls}
+    if enable_ls and not r_ls.empty:
+        returns_dict["LS"] = r_ls
+    if enable_ew and not r_ew.empty:
+        returns_dict["EW"] = r_ew
+    returns_dict["LO_PP"] = strategy_dfs["PP_long_only"]["r_estrategia"]
+    returns_dict["LO_CC"] = strategy_dfs["CC_long_only"]["r_estrategia"]
+    returns_dict["LO_Col"] = strategy_dfs["Collar_long_only"]["r_estrategia"]
+    if enable_ls and "PP_long_short" in strategy_dfs:
+        returns_dict["LS_PP"] = strategy_dfs["PP_long_short"]["r_estrategia"]
+        returns_dict["LS_CC"] = strategy_dfs["CC_long_short"]["r_estrategia"]
+        returns_dict["LS_Col"] = strategy_dfs["Collar_long_short"]["r_estrategia"]
+    if enable_ew and "PP_equiweights" in strategy_dfs:
+        returns_dict["EW_PP"] = strategy_dfs["PP_equiweights"]["r_estrategia"]
+        returns_dict["EW_CC"] = strategy_dfs["CC_equiweights"]["r_estrategia"]
+        returns_dict["EW_Col"] = strategy_dfs["Collar_equiweights"]["r_estrategia"]
+    hedge_ratio_dict = {"LO": hedge_lo}
+    if enable_ls and not hedge_ls.empty:
+        hedge_ratio_dict["LS"] = hedge_ls
+    if enable_ew and not hedge_ew.empty:
+        hedge_ratio_dict["EW"] = hedge_ew
+
+    # ---- Alineación común de fecha de inicio ----
+    # reporting.alignment ∈ {null, "first_beta", "first_full_window", "<YYYY-MM-DD>"}
+    # null            → cada serie empieza cuando puede (comportamiento original)
+    # first_beta      → primera fecha con β disponible (incluye short_window=True)
+    # first_full_window → primera fecha con ventana de β completa
+    # YYYY-MM-DD     → fecha custom
+    rcfg = cfg.get("reporting", {})
+    alignment = rcfg.get("alignment")
+    cutoff_alignment: Optional[pd.Timestamp] = None
+    if alignment:
+        if alignment == "first_beta":
+            cands_min = [df.index.min() for df in hedge_ratio_dict.values()
+                         if df is not None and not df.empty]
+            cutoff_alignment = min(cands_min) if cands_min else None
+        elif alignment == "first_full_window":
+            def _first_full(beta_df: pd.DataFrame):
+                if (beta_df is None or beta_df.empty
+                        or "flag_short_window" not in beta_df.columns):
+                    return None
+                stable = beta_df.index[~beta_df["flag_short_window"].astype(bool)]
+                return stable[0] if len(stable) else None
+            cands = [_first_full(df) for df in hedge_ratio_dict.values()]
+            cands = [c for c in cands if c is not None]
+            cutoff_alignment = max(cands) if cands else None
+        else:
+            try:
+                cutoff_alignment = pd.Timestamp(alignment)
+            except Exception:
+                logger.warning(
+                    f"[FASE 6] reporting.alignment={alignment!r} no parseable; "
+                    "se ignora.")
+
+        if cutoff_alignment is not None:
+            logger.info(
+                f"[FASE 6 | alineación] reporting.alignment={alignment!r} "
+                f"→ cutoff={cutoff_alignment.date()} aplicado a TODAS las series."
+            )
+            def _apply_cutoff(v: pd.Series) -> pd.Series:
+                if v.empty or not isinstance(v.index, pd.DatetimeIndex):
+                    return v
+                return v[v.index >= cutoff_alignment]
+            returns_dict = {k: _apply_cutoff(v) for k, v in returns_dict.items()}
 
     # Métricas en periodo COMPLETO (incluye warm-up).
     metrics_full = compute_metrics(returns_dict,
@@ -1998,7 +2507,8 @@ def main() -> None:
             return stable_idx[0] if len(stable_idx) else None
 
         c_lo = _first_stable(hedge_lo)
-        c_ls = _first_stable(hedge_ls)
+        c_ls = _first_stable(hedge_ls) if (
+            enable_ls and not hedge_ls.empty) else None
         if c_lo is not None and c_ls is not None:
             cutoff_stable = max(c_lo, c_ls)
         elif c_lo is not None:
@@ -2037,28 +2547,113 @@ def main() -> None:
 
     # ---------------- OUTPUT ----------------
     t7 = log_phase_start("OUT", "Excel")
-    # Tabla retornos cartera
-    portfolio_returns = pd.DataFrame({
-        "r_LO": r_lo,
-        "r_LS": r_ls,
-        "r_benchmark": bench_returns_monthly,
-        "rf_mensual": rf_df["rf_cont_monthly"].reindex(r_lo.index),
-    })
+
+    # Helper: aplica el cutoff de alineación a un DataFrame/Series con
+    # DatetimeIndex (no toca tablas por ticker como Precios_Historicos).
+    def _aligned(obj):
+        if cutoff_alignment is None or obj is None:
+            return obj
+        if isinstance(obj, (pd.DataFrame, pd.Series)) \
+                and isinstance(obj.index, pd.DatetimeIndex):
+            return obj[obj.index >= cutoff_alignment]
+        return obj
+
+    # Tabla retornos cartera — TODAS las series alineadas al cutoff común
+    bench_aligned = _aligned(bench_returns_monthly)
+    r_lo_aligned = _aligned(r_lo)
+    rf_aligned = rf_df["rf_cont_monthly"].reindex(r_lo_aligned.index)
+    portfolio_returns_cols = {
+        "r_LO": r_lo_aligned,
+        "r_benchmark": bench_aligned,
+        "rf_mensual": rf_aligned,
+    }
+    if enable_ls and not r_ls.empty:
+        portfolio_returns_cols["r_LS"] = _aligned(r_ls)
+    if enable_ew and not r_ew.empty:
+        portfolio_returns_cols["r_EW"] = _aligned(r_ew)
+    portfolio_returns = pd.DataFrame(portfolio_returns_cols)
+
+    # ---- Inyección de fila t₀ (1 mes antes del cutoff) ----
+    # Sirve como punto de partida visual para wealth y gráficos.
+    # NO afecta a métricas (que usan returns_dict sin t₀).
+    if cutoff_alignment is not None and not portfolio_returns.empty:
+        t0_date = cutoff_alignment - pd.offsets.MonthEnd(1)
+        t0_row = pd.DataFrame(
+            {col: [0.0] for col in portfolio_returns.columns},
+            index=pd.DatetimeIndex([t0_date], name=portfolio_returns.index.name),
+        )
+        portfolio_returns = pd.concat([t0_row, portfolio_returns]).sort_index()
+        logger.info(
+            f"[OUT] Fila t₀={t0_date.date()} añadida con r=0 (wealth base)."
+        )
+
     portfolio_returns["wealth_LO"] = (
         (1.0 + portfolio_returns["r_LO"]).cumprod() * INITIAL_CAPITAL
     )
-    portfolio_returns["wealth_LS"] = (
-        (1.0 + portfolio_returns["r_LS"]).cumprod() * INITIAL_CAPITAL
-    )
+    if "r_LS" in portfolio_returns:
+        portfolio_returns["wealth_LS"] = (
+            (1.0 + portfolio_returns["r_LS"]).cumprod() * INITIAL_CAPITAL
+        )
+    if "r_EW" in portfolio_returns:
+        portfolio_returns["wealth_EW"] = (
+            (1.0 + portfolio_returns["r_EW"]).cumprod() * INITIAL_CAPITAL
+        )
     portfolio_returns["wealth_benchmark"] = (
         (1.0 + portfolio_returns["r_benchmark"]).cumprod() * INITIAL_CAPITAL
     )
     portfolio_returns["excess_LO"] = (
         portfolio_returns["r_LO"] - portfolio_returns["rf_mensual"]
     )
-    portfolio_returns["excess_LS"] = (
-        portfolio_returns["r_LS"] - portfolio_returns["rf_mensual"]
-    )
+    if "r_LS" in portfolio_returns:
+        portfolio_returns["excess_LS"] = (
+            portfolio_returns["r_LS"] - portfolio_returns["rf_mensual"]
+        )
+    if "r_EW" in portfolio_returns:
+        portfolio_returns["excess_EW"] = (
+            portfolio_returns["r_EW"] - portfolio_returns["rf_mensual"]
+        )
+
+    # Recortar las hojas de estrategia y hedge_ratio al cutoff común;
+    # luego inyectar fila t₀ en cada estrategia (wealth_acumulado base).
+    def _prepend_t0_strategy(df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty or cutoff_alignment is None:
+            return df
+        t0_date = cutoff_alignment - pd.offsets.MonthEnd(1)
+        # Fila t₀ con todos los retornos en 0, wealth = capital inicial,
+        # cobertura no aplicada, y NaN/0 en strikes/precios.
+        zero_cols = ["r_cartera_base", "r_estrategia",
+                      "beta_mes", "abs_beta_mes",
+                      "n_contratos", "prima_pagada_USD", "prima_cobrada_USD",
+                      "payoff_opcion_USD", "prima_neta_USD",
+                      "coste_pct_cartera"]
+        nan_cols = ["s_inicio_mes", "s_fin_mes", "K_put_efectiva",
+                     "K_call_efectiva", "sigma_vix"]
+        row_data = {}
+        for col in df.columns:
+            if col == "wealth_acumulado":
+                row_data[col] = INITIAL_CAPITAL
+            elif col == "direccion":
+                row_data[col] = "t0_base"
+            elif col == "cobertura_aplicada":
+                row_data[col] = False
+            elif col == "motivo":
+                row_data[col] = "fila_t0"
+            elif col == "opcion_ITM" or col == "meses_beta_negativa":
+                row_data[col] = False
+            elif col in zero_cols:
+                row_data[col] = 0
+            elif col in nan_cols:
+                row_data[col] = np.nan
+            else:
+                row_data[col] = np.nan
+        t0_row = pd.DataFrame([row_data], index=pd.DatetimeIndex(
+            [t0_date], name=df.index.name))
+        return pd.concat([t0_row, df]).sort_index()
+
+    strategy_dfs_aligned = {
+        k: _prepend_t0_strategy(_aligned(v))
+        for k, v in strategy_dfs.items()
+    }
 
     all_data = {
         "precios_mensuales": monthly_px,
@@ -2067,15 +2662,17 @@ def main() -> None:
         "meta_long_only": meta_lo,
         "weights_long_short": weights_ls,
         "meta_long_short": meta_ls,
+        "weights_ew": weights_ew,
         "portfolio_returns": portfolio_returns,
-        "hedge_ratio": hedge_combined,
+        "hedge_ratio": _aligned(hedge_combined),
         "bsm_pricing": df_bsm,
-        "strategy_dfs": strategy_dfs,
+        "strategy_dfs": strategy_dfs_aligned,
         "hedge_costs": hedge_costs,
         "metrics": metrics,
         "metrics_full": metrics_full,
         "metrics_stable": metrics_stable,
         "cutoff_stable": cutoff_stable,
+        "cutoff_alignment": cutoff_alignment,
     }
     write_excel(all_data, cfg)
     log_phase_end("OUT", "Excel", t7)

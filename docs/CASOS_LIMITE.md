@@ -72,15 +72,22 @@ Severidades:
 
 ### 1.3 Outliers de retornos mensuales (|r| > 100%)
 
-- **Causa**: la fuente yfinance devuelve precios contaminados para tickers post-delisting (M&A, LBO, quiebra) — sigue emitiendo "datos" años después del fin de cotización, oscilando entre último precio real y valor residual fantasma. También algunos splits/spin-offs no se ajustan retroactivamente.
+- **Causa**: la fuente yfinance devuelve precios contaminados para tickers post-delisting (M&A, LBO, quiebra) — sigue emitiendo "datos" años después del fin de cotización, oscilando entre último precio real y valor residual fantasma. También algunos splits/spin-offs no se ajustan retroactivamente. Adicionalmente, hay **movimientos reales extremos** legítimos del mercado (GME 2021-01, MRNA 2020-11, etc.) que **NO** son errores.
 - **Detección**: cualquier `|r_mensual| > 1.0` (=100%) en el universo de Equities del SPX se considera outlier candidato. En el periodo 2010-2026 se detectaron **94 outliers en 34 tickers**.
-- **Comportamiento del pipeline base** (cuando el filtro está implementado):
-  - 🟢 categorías A (dato inválido), B (evento mal ajustado) y D (dudoso) → NaN.
-  - 🟢 categoría C (movimiento real verificable) → se conserva.
-- **Auditoría obligatoria**: ejecutar `python scripts/diagnostico_outliers.py` antes de aplicar cualquier filtro. Genera `output/debug/_outliers_diagnostico.xlsx` con clasificación de cada outlier. **El filtro NO se aplica sin ese Excel previo.**
+- **Clasificación obligatoria** (4 categorías, ver `docs/METODOLOGIA.md` §5.1):
+  - **A — Dato inválido**: 56 outliers, 9 tickers → filtrar siempre.
+  - **B — Evento mal ajustado**: 20 outliers, 13 tickers → filtrar siempre.
+  - **C — Movimiento real**: 11 outliers, 9 tickers → **mantener** en modelo base.
+  - **D — Dudoso**: 7 outliers, 6 tickers → filtrar prudencialmente.
+- **Tres escenarios reproducibles**:
+  - 🟢 `outlier_filter_mode = "none"` → sin filtro (Escenario 0, comparación).
+  - 🟢 `outlier_filter_mode = "base"` (default) → filtra A + B + D, mantiene C (Escenario 1, modelo principal).
+  - 🟢 `outlier_filter_mode = "robust"` → filtra A + B + C + D (Escenario 2, sensibilidad).
+- **Auditoría obligatoria** (regla R2 de `docs/rules.md`): ejecutar `python scripts/diagnostico_outliers.py` antes de aplicar cualquier filtro. Genera `output/debug/_outliers_diagnostico.xlsx`. **El filtro NO se aplica sin ese Excel previo y revisión humana.**
 - **Documentación completa**: ver `docs/METODOLOGIA.md` §5.1.
-- **Ubicación del filtro** (cuando se implemente): `compute_returns()` tras `pct_change()`, lectura del Excel de diagnóstico para aplicar `decision_metodologica` por outlier.
-- **Impacto si NO se filtra**: en el run actual, el outlier `TIE 2012-05 = +831%` (peso 0.81% en la cartera LO) generó por sí solo un retorno mensual de cartera de +666%, distorsionando todas las métricas downstream.
+- **Ubicación del filtro**: `compute_returns()` tras `pct_change()`, lectura del Excel de diagnóstico para aplicar `decision_metodologica` por outlier.
+- **Impacto si NO se filtra**: en el run actual, el outlier `TIE 2012-05 = +831%` (peso 0.81% en la cartera LO) generó por sí solo un retorno mensual de cartera de +666%, distorsionando todas las métricas downstream. Cat A elimina ese caso preservando GME 2021-01 (squeeze real).
+- **NO se interpreta C como señal predictiva**: los movimientos reales se mantienen como rentabilidad observable e invertible, pero no como input persistente del estimador. La variante robusta evalúa la sensibilidad excluyéndolos.
 
 ### 1.2 Benchmark con meses faltantes
 - **Causa**: huecos en `^GSPC`.

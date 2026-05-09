@@ -9,13 +9,17 @@
     "universe_file": "data/metadata/sp500_jan1_2010_2026_combined.csv",
     "missing_log": "logs/missing_tickers.txt",
     "spx_dividends_file": "data/raw/spx_historical_dividend.csv",
-    "log_file": "logs/pipeline.log"
+    "log_file": "logs/pipeline.log",
+    "outlier_filter_mode": "base",
+    "outlier_diagnostic_file": "output/debug/_outliers_diagnostico.xlsx"
   },
 
   "portfolio": {
     "lookback_months": 12,
     "rebalance_freq": "ME",
     "cov_method": "sample",
+    "enable_long_short": false,
+    "enable_equiweights": true,
     "long_only": {
       "weight_min": 0.0,
       "weight_max": 1.0
@@ -44,11 +48,15 @@
     "vol_method": "VIX",
     "contract_multiplier": 100,
     "transaction_cost_bps": 0,
-    "skip_when_short_window": true
+    "skip_when_short_window": false,
+    "coverage_in_short_window": "scaled",
+    "beta_window_full": 36,
+    "beta_window_min": 12
   },
 
   "reporting": {
-    "exclude_short_window_metrics": true
+    "exclude_short_window_metrics": true,
+    "alignment": "first_beta"
   },
 
   "output": {
